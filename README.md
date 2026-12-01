@@ -183,7 +183,7 @@ def get_order(order_id: str) -> dict:
 | --- | --- |
 | Mocks and context | `mock`, `observe`, `MockToolNode`, `mock_wrap`, `apply_mocks`, `mock_result`, `MockToolError`, `SimulationContext`, `get_simulation_context`, `world_state`, `world_state_snapshot` |
 | Session | `configure`, `start_session`, `get_full_state`, `get_events`, `active_session_id`, `mock_service_url`, `MockService`, `MockServiceClient` |
-| Faults | `HarnessFault` (the harness refuses a path it does not cover; the scenario is recorded as not valid, not scored against the agent) and `AgentFault` (the agent failed where no Python frame can show it) |
+| Faults | `HarnessFault` (the harness refuses a path it does not cover; the scenario is recorded as not valid, not scored against the agent) and `AgentFault` (the agent failed where no Python frame can show it; `tool_trail=` hands over the failed turn's calls) |
 | Host effects | `cli_hooks`, `confine`, `host_effects_granted`, `host_read_scope` |
 | Files and rows | `file_row`, `store_record`, `model_input_context`, `ToolDescriptor` |
 | The `code` action channel | `code_intercept_call`, `install_code_hook`, `install_code_hook_from_env`, `uninstall_code_hook`, `sitecustomize_source`, `write_sitecustomize`, `watch_interception`, `build_code_surface`, `emit_code_surface`, `CodeSurfaceGenerationError` |

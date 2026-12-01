@@ -35,6 +35,7 @@ from plurai.ingest.disclosure import (
     IngestAuditError,
     PART_UPLOAD_EVENT,
     PART_UPLOAD_FAILED_EVENT,
+    _legal_lines,
     disclosure_relpath,
     write_disclosure_file,
     write_part_audit_entries,
@@ -156,8 +157,9 @@ def part_lines(parts: tuple[BuiltPart, ...] | list[BuiltPart]) -> list[str]:
 
 
 def render_parts_disclosure(parts: tuple[BuiltPart, ...] | list[BuiltPart], *, target: str) -> str:
-    """The disclosure for parts that go out as written (agent descriptions), which have no scrub to report."""
-    return '\n'.join(['Plurai ingestion — pre-upload disclosure', f'  target:  {target}', *part_lines(parts)])
+    """The disclosure for parts that go out as written (agent descriptions), which have no scrub to report. Like every
+    disclosure it ends on the data-handling page and the legal documents the upload is covered by."""
+    return '\n'.join(['Plurai ingestion — pre-upload disclosure', f'  target:  {target}', *part_lines(parts), *_legal_lines()])
 
 
 def _audit_record(part: BuiltPart) -> dict[str, Any]:

@@ -81,6 +81,7 @@ from plurai._protocol import (
     PIPELINE_NOT_INITIALIZED_MESSAGE,
     AGENT_RAISED_KIND,
     AdapterErrorSubkind,
+    adapter_error_is_scoreable,
     AgentError,
     AgentFault,
     AgentResponse,
@@ -1496,6 +1497,28 @@ def _error_trail(result: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         return [], {}
 
 
+def _is_recursion_fault(exc: BaseException) -> bool:
+    """Whether ``exc`` is an :class:`AgentFault` a harness raised while handling a recursion/step-limit error, to hand
+    the turn's trail over: the failure is that limit. The cause is read as Python reports it, the explicit ``from``
+    first, else the exception being handled when it was raised. The provider's failure (:func:`_provider_owns`) keeps
+    the provider's reading."""
+    if not isinstance(exc, AgentFault):
+        return False
+    cause = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return cause is not None and is_recursion_limit_error(cause) and not _provider_owns(exc)
+
+
+def _trail_on_fault(exc: BaseException) -> dict[str, Any]:
+    """``{'tool_trail': [...]}`` from the :class:`AgentFault` a harness raised with the failed turn's trail, or ``{}``.
+
+    Coerced as a returned turn's state is (:func:`_extract_agent_state`), so the envelope stays JSON-safe and the
+    trail's framework-injected arguments are left out the same way.
+    """
+    # getattr: a subclass that skips ``AgentFault.__init__`` has no ``tool_trail``, and this runs on the failure path.
+    trail = getattr(exc, 'tool_trail', None) if isinstance(exc, AgentFault) else None
+    return _extract_agent_state({AGENT_STATE_TOOL_TRAIL_KEY: trail}) if trail else {}
+
+
 def _warn_turn_not_pushed(turn_idx: int, reason: str) -> None:
     """Name the turn the service was not told about, and what that costs."""
     # stderr only — stdout carries the JSONL IPC handshake.
@@ -2786,13 +2809,14 @@ class _ChildSession:
             # RuntimeError subclass, so checking the recursion fingerprint
             # first prevents the async-footgun branch from swallowing it.
             traceback.print_exc(file=sys.stderr)
-            if is_recursion_limit_error(exc):
+            if is_recursion_limit_error(exc) or _is_recursion_fault(exc):
                 return AgentError(
                     kind='adapter',
                     subkind='graph_recursion',
                     exc_class=_exc_class(exc),
                     message=str(exc),
                     turn_idx=msg.turn_idx,
+                    agent_state=_trail_on_fault(exc),
                 )
             if isinstance(exc, RuntimeError) and is_async_run_footgun(exc):
                 return AgentError(
@@ -2803,11 +2827,14 @@ class _ChildSession:
                     turn_idx=msg.turn_idx,
                 )
             stops = take_cli_stops()  # the turn's LAST stop is the one its raise ended on
+            kind = _invoke_raise_kind(exc, harness_file=getattr(self.module, '__file__', None), agent_stop=bool(stops) and stops[-1].agent_owned)
             return AgentError(
-                kind=_invoke_raise_kind(exc, harness_file=getattr(self.module, '__file__', None), agent_stop=bool(stops) and stops[-1].agent_owned),
+                kind=kind,
                 exc_class=_exc_class(exc),
                 message=str(exc),
                 turn_idx=msg.turn_idx,
+                # The kinds that land the dialog carry the turn's trail; the others are not graded on its turns.
+                agent_state=_trail_on_fault(exc) if kind in (AGENT_RAISED_KIND, PROVIDER_INFRA_KIND) else {},
             )
         # How the turn's LAST CLI query ended, read once its end has arrived (the CLI fires StopFailure
         # without awaiting it). On a turn that returned, that end settles the CLI's own provider notes: a
@@ -3299,18 +3326,27 @@ def _installed_library_roots() -> tuple[str, ...]:
     return tuple({os.path.realpath(root) for root in (sysconfig.get_paths()['purelib'], sysconfig.get_paths()['platlib'], *site.getsitepackages())})
 
 
+def _provider_owns(exc: BaseException) -> bool:
+    """Whether a raise inside ``invoke_agent`` is its provider's failure: the provider check over its chain
+    (:func:`_provider_unavailable`), or an :class:`AgentFault` whose text embeds the provider's spend-cap envelope
+    verbatim (:func:`_embeds_spend_cap_envelope`). Every reading of an ``AgentFault`` asks this first, so the provider
+    wins over both the agent and a recursion cause."""
+    return _provider_unavailable(exc) or (isinstance(exc, AgentFault) and _embeds_spend_cap_envelope(str(exc)))
+
+
 def _invoke_raise_kind(exc: BaseException, *, harness_file: str | None, agent_stop: bool) -> ErrorKind:
     """The owner of a raise inside ``invoke_agent``: ``'provider_infra'`` when its provider, transport or model
     runtime failed the call; ``'agent_raised'`` (a failed trial the agent owns) when it was raised in the agent's
     own code, or is the runtime's error result on a turn whose last CLI stop the agent owns (``agent_stop``: its
     model's reply hit its output budget), or is a :class:`plurai.AgentFault` a harness raised on the agent's behalf
-    (read on the raise itself, never its chain) — unless its text embeds the provider's spend-cap envelope verbatim
-    (:func:`_embeds_spend_cap_envelope`), which is ``'provider_infra'``; anything else (a harness bug, plurai) stays
-    ``'other'``. Both but ``agent_raised`` are errored."""
-    if _provider_unavailable(exc):
+    (read on the raise itself; the caller reads a recursion error it was raised from, :func:`_is_recursion_fault`).
+    The provider reading (:func:`_provider_owns`) comes first, so an ``AgentFault`` whose text embeds the provider's
+    spend-cap envelope is ``'provider_infra'``. Anything else (a harness bug, plurai) stays ``'other'``. Both but
+    ``agent_raised`` are errored."""
+    if _provider_owns(exc):
         return PROVIDER_INFRA_KIND
     if isinstance(exc, AgentFault):
-        return PROVIDER_INFRA_KIND if _embeds_spend_cap_envelope(str(exc)) else AGENT_RAISED_KIND
+        return AGENT_RAISED_KIND
     if agent_stop and _RUNTIME_SDK_RESULT in _lineage(exc):
         return AGENT_RAISED_KIND
     return AGENT_RAISED_KIND if _raised_in_agent_code(exc, harness_file=harness_file) else 'other'
@@ -3665,6 +3701,21 @@ async def _setup_stdio(
 _IPC_KEPT_STATE_KEYS: frozenset[str] = frozenset({PROVIDER_TURN_FAULT_KEY, TURN_END_UNOBSERVED_KEY})
 
 
+#: A failed turn's tool result cut to fit one IPC line. It reads as an answer, so the attempt's tool activity
+#: (``pre_crash_tool_activity``) is the same after the cut.
+_CUT_RESULT = '[plurai: this tool result did not fit one IPC line and is not reported]'
+
+
+def _with_result_cut(entry: Any) -> Any:
+    """``entry`` with a non-empty ``result`` replaced by :data:`_CUT_RESULT`. An empty answer stays as it is: it is
+    small, and the cut must not make a silent call read as one that answered."""
+    from plurai.run_simulation import _tool_response_is_empty  # noqa: PLC0415  # the oversize path only
+
+    if not isinstance(entry, dict) or 'result' not in entry or _tool_response_is_empty(entry['result']):
+        return entry
+    return {**entry, 'result': _CUT_RESULT}
+
+
 def _fit_to_ipc_line(msg: Message, *, size: int) -> Message:
     """``msg`` reduced to what can cross one IPC line, for the two envelopes that carry customer bulk.
 
@@ -3673,8 +3724,9 @@ def _fit_to_ipc_line(msg: Message, *, size: int) -> Message:
     reply drops its message chain and the bulk of its agent state and keeps ``ai_text``,
     ``agent_actions`` and the state markers the parent types the turn by (:data:`_IPC_KEPT_STATE_KEYS`,
     marked ``agent_state[IPC_TRIMMED_KEY]``, which the parent records per turn); a reply still too long becomes a scoreable
-    ``reply_oversized`` adapter error that keeps how the user's act went. Any other envelope is sent as it is, and the parent's reader
-    names the overrun.
+    ``reply_oversized`` adapter error that keeps how the user's act went. A failed turn's error keeps its trail's calls
+    with each answer cut (:func:`_with_result_cut`), or else drops the trail; either way stderr says so. Any other
+    envelope is sent as it is, and the parent's reader names the overrun.
     """
 
     def _fits(candidate: Message) -> bool:
@@ -3684,6 +3736,21 @@ def _fit_to_ipc_line(msg: Message, *, size: int) -> Message:
         marker = {'_finalize_error': f'IpcLineOverrun: the snapshot does not fit one IPC line ({size} bytes > {IPC_LINE_LIMIT_BYTES})'}
         trimmed = replace(msg, final_world_state=marker)
         return trimmed if _fits(trimmed) else replace(trimmed, tool_events=marker)
+    if isinstance(msg, AgentError) and msg.agent_state and not adapter_error_is_scoreable(msg.subkind):
+        # A failed turn's trail is evidence beside the failure, never worth the failure itself. The results are its
+        # bulk; the calls that explain the turn's effects cross with each answer cut, or the trail is dropped.
+        over = f'does not fit one IPC line ({size} bytes > {IPC_LINE_LIMIT_BYTES})'
+        trail = msg.agent_state.get(AGENT_STATE_TOOL_TRAIL_KEY)
+        if isinstance(trail, list):
+            cut = replace(msg, agent_state={**msg.agent_state, AGENT_STATE_TOOL_TRAIL_KEY: [_with_result_cut(entry) for entry in trail]})
+            if _fits(cut):
+                print(f'[plurai.child] the tool trail of failed turn {msg.turn_idx} {over}: its results are cut, its calls are reported', file=sys.stderr)
+                return cut
+            lost = f'the tool trail of failed turn {msg.turn_idx} {over} even with its results cut'
+        else:
+            lost = f'the agent state of failed turn {msg.turn_idx} {over}'
+        print(f"[plurai.child] {lost}, and is not reported: the turn's calls are missing beside its effects", file=sys.stderr)
+        return replace(msg, agent_state={})
     if isinstance(msg, AgentResponse):
         kept = {key: value for key, value in (msg.agent_state or {}).items() if key in _IPC_KEPT_STATE_KEYS}
         trimmed = replace(msg, full_messages=[], agent_state={**kept, IPC_TRIMMED_KEY: True})

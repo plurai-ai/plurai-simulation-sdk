@@ -1,6 +1,6 @@
 """Resolve the env-scoped **anonymization posture** from workspace config.
 
-An env is either ``raw`` (default — data egresses unscrubbed under the customer's DPA
+An env is either ``raw`` (default — data egresses unscrubbed under the customer's terms
 with Plurai) or ``anonymized`` (the opt-in local scrub runs fail-closed before egress).
 The posture is a durable **per-env declaration**, never a per-run flag, so it lives in
 workspace config; the first plugin ingest skill writes it once, from the operator's answer, and every

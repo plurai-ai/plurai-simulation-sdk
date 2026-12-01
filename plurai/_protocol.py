@@ -21,7 +21,7 @@ import enum
 import json
 import math
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, ClassVar, Final, Literal, get_args
 
@@ -128,6 +128,7 @@ class OrchestratorAdapterError(RuntimeError):
         timed_out: bool = False,
         thread_id: str | None = None,
         raised_at: Literal['init', 'finalize'] | None = None,
+        failed_turn_agent_state: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.child_exc_class = child_exc_class
@@ -138,6 +139,9 @@ class OrchestratorAdapterError(RuntimeError):
         self.timed_out = timed_out
         self.thread_id = thread_id
         self.raised_at = raised_at
+        #: The ``agent_state`` the child carried for the turn this error ended (its tool trail, when the harness
+        #: handed one over on :class:`AgentFault`). ``None`` when there is none, an empty state included.
+        self.failed_turn_agent_state = failed_turn_agent_state or None
 
 
 class FinalizePollTimeout(OrchestratorAdapterError):  # noqa: N818  # frozen public name; MUST NOT rename
@@ -480,14 +484,29 @@ class AgentFault(Exception):  # noqa: N818  # public name, raised by a harness o
     """Raised by a harness ON THE AGENT'S BEHALF: the agent's own code raised where no Python frame can show it
     (a bridge child in another runtime), and the harness has already attributed ownership to the agent.
 
-    ``invoke_agent`` raising it is read as ``agent_raised`` (a failed trial the agent owns) — on the raised
-    exception itself, never its chain, and only after the provider check and any harness fault recorded in the
-    turn. It records nothing, so it never hides a ``HarnessFault``. A message that embeds the provider's own
-    spend-cap error envelope verbatim is read as ``provider_infra`` instead: the agent's provider refused the call.
+    ``invoke_agent`` raising it is read as ``agent_raised`` (a failed trial the agent owns), after any harness fault
+    recorded in the turn. It records nothing, so it never hides a ``HarnessFault``. The provider reads first: a
+    provider failure on its chain, or a message that embeds the provider's own spend-cap error envelope verbatim, is
+    ``provider_infra`` (the agent's provider refused the call). Next, one raised while handling a recursion/step-limit
+    error (``raise AgentFault(...) from exc``, or the same raise inside ``except`` without ``from``) is read as that
+    limit, ``agent_recursion_budget``, so a harness can hand its trail over without changing what the failure was.
+    Nothing else on its chain is read.
+
+    ``tool_trail`` is the failed turn's tool trail: this turn's calls only, in the shape a turn that returned reports
+    under ``agent_state['tool_trail']``. An entry whose ``call_id`` an earlier turn already reported is dropped, so a
+    cumulative trail does not record that call twice. A turn that acted before it failed has effects in the world;
+    without its trail those effects reach the judges with no call that made them. ``None`` reports no trail. The trail
+    is read on a dialog turn only: a pipeline hop that raises does not carry it.
     """
 
-    def __init__(self, *args: object) -> None:
+    def __init__(self, *args: object, tool_trail: Sequence[Mapping[str, Any]] | None = None) -> None:
         super().__init__(*args)
+        # Never raises on the trail: the fault is built inside the harness's ``except``, and a raise here would replace
+        # the agent's failure with the harness's. Only a list or a tuple is a trail; anything else reports no trail. An
+        # entry that is not a mapping is kept as given; the trail readers skip it.
+        self.tool_trail: list[Any] | None = (
+            [dict(entry) if isinstance(entry, Mapping) else entry for entry in tool_trail] if isinstance(tool_trail, (list, tuple)) else None
+        )
 
 
 class HarnessFaultRaised(OrchestratorAdapterError):  # noqa: N818  # sibling of the frozen public names above
@@ -677,8 +696,9 @@ class GraphRecursionWrap(OrchestratorAdapterError):  # noqa: N818  # frozen publ
         cause_class: Literal['local_seed', 'remote_mock', 'unknown'] = 'unknown',
         thread_id: str | None = None,
         turn_idx: int | None = None,
+        failed_turn_agent_state: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message, thread_id=thread_id)
+        super().__init__(message, thread_id=thread_id, failed_turn_agent_state=failed_turn_agent_state)
         self.cause_class = cause_class
         self.turn_idx = turn_idx
 
@@ -1243,8 +1263,11 @@ class AgentError:
     parent builds that turn from: without them it can only manufacture an empty one, and a turn
     the agent really did run reaches transcript.json with ``turn_messages: []`` and
     ``agent_state: {}`` — the tool trail dropped at the one boundary where it can still be kept.
-    Empty on the FATAL subkinds, on ``kind='other'`` and on ``'agent_raised'``: there is no result to carry when the
-    invocation itself raised.
+    Empty on the FATAL subkinds, on ``kind='other'``, on ``'agent_raised'`` and on ``'provider_infra'``: there is no
+    result to carry when the invocation itself raised. The one exception is ``agent_state`` on ``'agent_raised'``,
+    ``'provider_infra'`` and ``'graph_recursion'``, which carries ``{'tool_trail': [...]}`` when the harness handed
+    the failed turn's trail over on :class:`AgentFault`: the turn may have acted before it failed, and the parent
+    keeps those calls.
     """
 
     kind: ErrorKind = 'other'

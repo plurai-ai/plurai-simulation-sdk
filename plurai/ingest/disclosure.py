@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 #: disclosure when set. An empty one prints nothing.
 TERMS_OF_SERVICE_URL = ''
 PRIVACY_POLICY_URL = ''
+#: The public page that says what Plurai receives and how it handles an upload. Every disclosure links it.
+DATA_HANDLING_URL = 'https://github.com/plurai-ai/plurai-simulation/blob/main/docs/data-and-privacy.md'
 
 #: Append-only audit log location, relative to the workspace root.
 AUDIT_LOG_RELPATH = f'{KEY_DIR_NAME}/uploads/audit.log'
@@ -51,8 +53,9 @@ _OPT_IN_NAG = "  !! opt in per env: set 'anonymize: true' in plurai.config.yaml 
 
 
 def _legal_lines() -> list[str]:
-    """One line per published legal document the upload is covered by."""
+    """The data-handling page, then one line per published legal document the upload is covered by."""
     return [
+        f'  data handling:    {DATA_HANDLING_URL}',
         *([f'  terms of service: {TERMS_OF_SERVICE_URL}'] if TERMS_OF_SERVICE_URL else []),
         *([f'  privacy policy:   {PRIVACY_POLICY_URL}'] if PRIVACY_POLICY_URL else []),
     ]
@@ -164,7 +167,7 @@ class UploadPreview:
 
     def render(self) -> str:
         if self.posture == 'raw':
-            # LOUD banner: raw egress is a deliberate, DPA-governed choice — say so unmissably.
+            # LOUD banner: raw egress is a deliberate choice governed by the user's terms with Plurai — say so unmissably.
             # The PROVENANCE line separates a declined posture from an unset one. Both egress
             # raw, so both keep the unscrubbed warning; only the second is news, and only the
             # second gets the opt-in nag — repeating it at an operator who already wrote
@@ -182,7 +185,7 @@ class UploadPreview:
                 [
                     'Plurai ingestion — pre-upload disclosure',
                     posture_line,
-                    '  !! data will be uploaded UNSCRUBBED; processing is governed by your DPA with Plurai',
+                    '  !! data will be uploaded UNSCRUBBED; processing is governed by the terms you agreed to with Plurai',
                     *([] if declared or run else [_OPT_IN_NAG]),
                     f'  kind:    {self.kind}',
                     f'  target:  {self.target}',

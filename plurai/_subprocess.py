@@ -82,6 +82,7 @@ def _provider_infra(message: str, err: InitError | AgentError | PipelineError, *
 #: A raise inside the agent's own turn, by the child's typed ``kind``: the agent's outcome, or its provider's failure.
 _AGENT_TURN_RAISES: dict[str, type[OrchestratorAdapterError]] = {AGENT_RAISED_KIND: AgentRaised, PROVIDER_INFRA_KIND: ProviderInfra}
 
+
 #: The result of a user act the agent process could not be sent: its plurai SDK predates user acts.
 _UNEXECUTABLE_BY_AN_OLDER_CHILD: dict[str, Any] = {
     'status': 'unexecutable',
@@ -979,6 +980,7 @@ class ChildProcess:
                     cause_class='unknown',
                     thread_id=self._thread_id,
                     turn_idx=turn_idx,
+                    failed_turn_agent_state=err.agent_state if isinstance(err, AgentError) else None,
                 ) from cause
             raise OrchestratorAdapterError(message) from cause
         if err.kind == 'reset_contract':
@@ -1029,6 +1031,7 @@ class ChildProcess:
                 child_exc_class=err.exc_class,
                 child_message=err.message,
                 thread_id=self._thread_id,
+                failed_turn_agent_state=err.agent_state,
             ) from RuntimeError(f'{err.exc_class}: {err.message}')
         if err.kind == PROVIDER_INFRA_KIND:
             raise _provider_infra(f'child reported {err.exc_class} during {err.type}: {err.message}', err, thread_id=self._thread_id)

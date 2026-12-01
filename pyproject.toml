@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plurai-simulation-sdk"
-version = "1.1.0"
+version = "1.1.1"
 description = "Simulate conversations against your AI agent and score it on your policies."
 readme = "README.md"
 license = {text = "Proprietary"}
@@ -93,7 +93,12 @@ extract-bedrock = ["plurai-extract[bedrock]==1.0.3"]
 # Document readers the generated harness (simulate.py) previews agent output with. Bare `markitdown` ships no format readers (without `mammoth`
 # every .docx reads as unmeasurable); the extras are the readers: mammoth, python-pptx, openpyxl, pdfminer.six. `plurai.file_rows` imports
 # openpyxl and python-pptx directly.
-readers = ["markitdown[docx,pptx,xlsx,pdf]>=0.1.0"]
+readers = [
+    "markitdown[docx,pptx,xlsx,pdf]>=0.1.0",
+    # lxml 6.2.0 makes BeautifulSoup's `xml` parser drop namespace prefixes, so markitdown's math pre-pass rewrites word/document.xml
+    # without its `w:` namespace and mammoth refuses every .docx. The cap lifts once a fixed lxml or markitdown release ships.
+    "lxml<6.2",
+]
 # Client-side anonymization (plurai.ingest.anonymize), required only when an env sets `anonymize: true` in plurai.config.yaml. Presidio detects
 # PII with spaCy NER and the SDK replaces it with a keyed one-way hash. Ingestion is fail-closed: an opted-in env refuses to run without this
 # extra. The spaCy English model is not a PyPI dependency; install one of en_core_web_{lg,md,sm}, e.g. `python -m spacy download en_core_web_lg`.

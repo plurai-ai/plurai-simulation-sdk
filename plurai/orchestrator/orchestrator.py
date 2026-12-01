@@ -3127,6 +3127,10 @@ class ScenarioProgress:
     #: finalized, the log was never asked for, which is a different fact from an absent channel.
     mock_tool_events: dict[str, Any] | None = None
     mock_log_read: bool = False
+    #: The FAILED turn's index and the ``agent_state`` its error carried (its tool trail). A run has at most one: the
+    #: dialog lands or raises on it. The turn has no row in ``transcript_turns``, yet it may have acted before it
+    #: failed: its calls belong beside their effects.
+    failed_turn: tuple[int, dict[str, Any]] | None = None
     #: The merge ``run()`` shipped to ``/finalize``, once it has. A failure after that point (the
     #: finalize itself, a stub refusal) then reports exactly what was shipped, and the merge's
     #: warnings do not print a second time. ``tool_events_shipped`` tells a shipped ``None`` apart.
@@ -3146,8 +3150,57 @@ class ScenarioProgress:
         return merge_recovered_tool_calls(
             self.mock_tool_events,
             recovered_calls=self.recovered_message_calls,
-            agent_states=_agent_states_by_turn(self.transcript_turns, seed_agent_state=(self.resume_seed or {}).get('agent_state')),
+            agent_states=_agent_states_by_turn(
+                [
+                    *self.transcript_turns,
+                    *([{'turn_idx': self.failed_turn[0], 'agent_state': self._failed_turn_state(self.failed_turn[1])}] if self.failed_turn else []),
+                ],
+                seed_agent_state=(self.resume_seed or {}).get('agent_state'),
+            ),
         )
+
+    def _failed_turn_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        """``state``, the failed turn's, without a trail entry whose ``call_id`` a returned turn already reported.
+
+        A harness may hand the fault its whole cumulative trail; those earlier calls belong to the turns that made them,
+        not to the failed one. An entry with no string ``call_id`` cannot be matched and is kept.
+        """
+        trail = state.get('tool_trail')
+        if not isinstance(trail, list):
+            return state
+        reported = {
+            call_id
+            for turn in self.transcript_turns
+            if isinstance(turn, dict) and isinstance(turn.get('agent_state'), dict)
+            for entry in _list_or_empty(turn['agent_state'].get('tool_trail'))
+            if (call_id := _string_call_id(entry))
+        }
+        if not reported:
+            return state
+        kept = [entry for entry in trail if _string_call_id(entry) not in reported]
+        return {**state, 'tool_trail': kept}
+
+    def note_failed_turn(self, exc: BaseException, *, turn_idx: int, reference_of: Mapping[str, str]) -> None:
+        """Keep the tool trail ``exc`` carried for the failed turn ``turn_idx``, stamped with that turn.
+
+        Projected as a returned turn's state is (:func:`_wire_state_of`): the seed's trail is stripped by comparing
+        wire shapes, and the request body holds a served document as its reference and a long leaf as a descriptor.
+        """
+        if isinstance(exc, OrchestratorAdapterError) and exc.failed_turn_agent_state:
+            self.failed_turn = (turn_idx, _wire_state_of(exc.failed_turn_agent_state, reference_of, thread_id=self.thread_id) or {})
+
+
+def _list_or_empty(trail: object) -> list[Any]:
+    """An earlier turn's ``tool_trail`` when it is a list, else nothing: a harness's state is its own shape, and a trail
+    that is not a list (``True``, a number) must not raise while the failed turn's state is built."""
+    return trail if isinstance(trail, list) else []
+
+
+def _string_call_id(entry: object) -> str | None:
+    """A trail entry's ``call_id`` when it is a non-empty string, else ``None``. A harness's trail is its own shape, so an
+    id that is a list or a dict (unhashable) is not an id to match on, and must not lose the scenario before /finalize."""
+    call_id = entry.get('call_id') if isinstance(entry, dict) else None
+    return call_id if isinstance(call_id, str) and call_id else None
 
 
 def _releasing_served_documents[**P, R](
@@ -3856,6 +3909,7 @@ class Orchestrator:
                             # The closing block owns what a failed closing call means.
                             closing_raised = exc
                             break
+                        progress.note_failed_turn(exc, turn_idx=turn_idx, reference_of=reference_of)
                         # LAND the dialog on a failure its owner caused after it started — the agent,
                         # its provider, the per-turn wall — instead of throwing away every turn it
                         # reached. Never before the first answered turn (a zero-turn transcript is no
@@ -4364,6 +4418,7 @@ class Orchestrator:
                             )
                         )
                     except Exception as closing_exc:
+                        progress.note_failed_turn(closing_exc, turn_idx=closing_turn_idx, reference_of=_reference_by_fold(served_documents))
                         # A HARNESS fault (or any typed failure the caller will re-drive) takes the path it
                         # takes on any other turn: re-driven or recorded, never scored with the closing turn
                         # missing. The agent's own failures (``landed_reason``) and an untyped raise finalize
