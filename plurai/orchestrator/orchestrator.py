@@ -24,7 +24,8 @@ Typical usage::
         observability=create_observability_sink(settings),
         client=build_default_client(settings),
     ) as o:
-        result = await o.run(scenario_set_id="set-uuid", scenario_id="scn_01", redrive_available=False, allow_turn_timeout_redrive=False, on_child_closed=None)
+        address = RunAddress("workspace", scenario_sha="<sha>")
+        result = await o.run(address=address, scenario_id="scn_01", redrive_available=False, allow_turn_timeout_redrive=False, on_child_closed=None)
         print(result.summary())
 """
 
@@ -106,6 +107,7 @@ from plurai.orchestrator.client import (
     submit_carrying_overrules,
     take_gate_authority,
 )
+from plurai.artifact_address import RunAddress
 from plurai.orchestrator.models import CreateThreadResponse, FinalizeResponse
 from plurai.orchestrator.redrive import static_trigger, wait_until_ready
 from plurai.orchestrator.local_paths import LOCAL_PATH_MARKER
@@ -3389,9 +3391,8 @@ class Orchestrator:
     async def run(
         self,
         *,
-        scenario_set_id: str,
+        address: RunAddress,
         scenario_id: str,
-        eval_set_id: str | None = None,
         agent_name: str = 'plurai-agent',
         agent_version: str = 'sim-1',
         max_turns: int = 5,
@@ -3485,9 +3486,8 @@ class Orchestrator:
         # resume code dropped. ``None`` when undeclared: the acts cross the wire exactly as today.
         choice_text = agent_io.choice_text
         thread = await self.client.create_thread(
-            scenario_set_id,
+            address,
             scenario_id,
-            eval_set_id=eval_set_id,
             agent_name=agent_name,
             agent_version=agent_version,
             max_turns=1 if replay_turn_only else max_turns,
@@ -3553,7 +3553,7 @@ class Orchestrator:
         async with self._scenario_scope(
             thread,
             agent_name=agent_name,
-            scenario_set_id=scenario_set_id,
+            scenario_label=address.scenario_label,
             # ``scenario_id`` IS the backend scenario FOLDER (the runner enumerates
             # ``s.folder_name``) — the key every sink's dataset upload stamps, hence the
             # observability join key. Renamed at this seam so the identity claim is
@@ -5049,11 +5049,11 @@ class Orchestrator:
     async def upload_datasets(
         self,
         *,
-        scenario_set_id: str,
+        address: RunAddress,
         out_dir: Path | str,
         scenario_ids: Sequence[str] | None = None,
     ) -> Any:
-        """Fetch a scenario set and upload it to the active observability sink.
+        """Fetch a scenario commit and upload it to the active observability sink.
 
         Opt-in (the CLI exposes ``--upload-datasets``). Fetches the set's
         scenario content from the backend server (KEY-FREE), gathers it, dispatches it
@@ -5069,7 +5069,7 @@ class Orchestrator:
         sink / transport failure is returned as a failed
         :class:`plurai.observability.dataset_upload.UploadResult`, never raised,
         so it can't abort the surrounding run. The FETCH step DOES raise on a
-        non-2xx (e.g. 404 for an unknown set id) — the caller explicitly asked
+        non-2xx (e.g. 404 for an unknown commit) — the caller explicitly asked
         to upload it.
 
         ``scenario_ids`` limits the upload to those scenario folders (a run uploads
@@ -5078,7 +5078,7 @@ class Orchestrator:
         Returns a :class:`plurai.observability.dataset_upload.UploadResult`.
         """
 
-        fetched = await self.client.fetch_scenario_set(scenario_set_id)
+        fetched = await self.client.fetch_commit_scenario_set(address.workspace_id, address.scenario_sha)
         return await upload_scenarios_from_fetch(
             fetched,
             sink=self.observability,
@@ -5351,7 +5351,7 @@ class Orchestrator:
         thread: CreateThreadResponse,
         *,
         agent_name: str,
-        scenario_set_id: str,
+        scenario_label: str,
         scenario_folder: str | None = None,
         dataset_name: str | None = None,
         agent_version: str,
@@ -5378,8 +5378,8 @@ class Orchestrator:
         # EXPLICIT ``dataset_name`` the caller threads in (the backend set's dataset name —
         # the SAME name the dataset-upload path targets, so tracing and upload register
         # against ONE provider dataset); else fall back to the generic experiment identity
-        # (the server-side ``experiment`` metadata key) and then the SCENARIO-SET id.
-        # Falling back to ``scenario_set_id`` (NOT ``agent_name``) keeps per-scenario
+        # (the server-side ``experiment`` metadata key) and then the scenario commit's label.
+        # Falling back to ``scenario_label`` (NOT ``agent_name``) keeps per-scenario
         # prepare_run's dataset aligned with what the set-level experiment / dataset upload
         # use, so ``agent_name`` stays a pure agent label. The LangSmith sink keeps its own
         # ``cfg.dataset`` (= ``LANGSMITH__DATASET``) taking PRIORITY over this passed value,
@@ -5394,7 +5394,7 @@ class Orchestrator:
         scenario_metadata = thread.scenario_metadata or {}
         scenario_name = scenario_metadata.get('scenario_name', thread.thread_id)
         experiment_name = scenario_metadata.get('experiment', '')
-        dataset_name = dataset_name or scenario_metadata.get('experiment') or scenario_set_id
+        dataset_name = dataset_name or scenario_metadata.get('experiment') or scenario_label
         run_ctx = await self.observability.prepare_run(
             agent_name=agent_name,
             experiment_name=experiment_name,

@@ -15,7 +15,7 @@ from plurai_mockenv._registry import _active_session_id, _set_active_session_id
 
 from plurai._protocol import _STUB_MODES, MockMode
 from plurai._mocking import client as _mock_client
-from plurai._mocking.client import MOCK_503_AWAITING_EDIT_FINALIZE, MOCK_503_RESTARTING, MockServiceError
+from plurai._mocking.client import MOCK_PORTS_EXHAUSTED, MockServiceError
 from plurai._mocking.local import _serve_local_mock
 
 #: The in-process local mock that ``configure(mode='local')`` and ``mode='mockless'`` start.
@@ -119,7 +119,7 @@ def configure(service_url: str | None = None, *, mode: MockMode = 'connect', moc
         # Pull the status_code from the exception to build the most specific
         # remediation message, then raise with the original error preserved.
         status_code = exc.status_code
-        hint = _configure_hint(service_url, status_code, str(exc), body='', code=exc.code)
+        hint = _configure_hint(service_url, status_code, code=exc.code)
         raise RuntimeError(f'plurai.configure({service_url!r}) could not reach a healthy mock: {hint}. Error: {exc}') from exc
 
     if health.get('status') == 'ok':
@@ -130,11 +130,11 @@ def configure(service_url: str | None = None, *, mode: MockMode = 'connect', moc
     # Treat the same as an HTTP failure — build the most specific hint we can.
     status_code = health.get('status_code')
     code = health.get('code') if isinstance(health.get('code'), str) else None
-    hint = _configure_hint(service_url, status_code, health.get('error') or '', body=str(health), code=code)
+    hint = _configure_hint(service_url, status_code, code=code)
     raise RuntimeError(f'plurai.configure({service_url!r}) could not reach a healthy mock: {hint}. Server said: {health.get("error")!r}.')
 
 
-def _configure_hint(service_url: str, status_code: int | None, error_text: str, *, body: str, code: str | None = None) -> str:
+def _configure_hint(service_url: str, status_code: int | None, *, code: str | None = None) -> str:
     """Return the most specific remediation hint for a configure failure.
 
     ``code`` is the backend's machine-readable discriminator (``MockServiceError.code``)
@@ -143,23 +143,10 @@ def _configure_hint(service_url: str, status_code: int | None, error_text: str, 
     if status_code in (401, 403):
         return 'the remote backend rejected the request — log in to the backend that hosts this mock (`plurai login`, or PLURAI_URL and PLURAI_TOKEN)'
     if status_code == 410:
-        # The backend distinguishes "env definition exists but isn't deployed"
-        # (code=needs_redeploy) from "env unknown". The former just needs a
-        # deploy_env / re-activation; only the latter needs a full regenerate.
-        if code == 'needs_redeploy' or 'needs_redeploy' in error_text or 'needs_redeploy' in body:
-            return "the mock env exists on the backend but isn't deployed — re-activate it with /use-env (which calls deploy_env)"
-        return 'the mock env is unknown on the backend — regenerate it with /generate-mock-env and use the new mock_service_url'
+        return "the backend holds no such commit of the workspace's mock env — point the mock_service_url at an env commit the workspace holds"
     if status_code == 503:
-        # The two states that produce a 503 here: a restart in flight, and an edit
-        # session holding the env.
-        if code == MOCK_503_AWAITING_EDIT_FINALIZE:
-            return (
-                'the mock env is held while an interrupted edit session still owes a finalize — '
-                'finish (or abandon) that edit session; the hold also clears when the session expires. '
-                'Waiting will not help: it is blocked on a human, not on a restart'
-            )
-        if code == MOCK_503_RESTARTING:
-            return 'the mock env crashed and the backend is restarting it — this clears on its own in a few seconds; retry'
+        if code == MOCK_PORTS_EXHAUSTED:
+            return 'every port for mocks on the backend is held by a request in flight — this clears in a moment; retry'
         return f'the backend is temporarily unavailable (HTTP 503{f", code={code}" if code else ""})'
     if status_code is not None:
         return f'the backend returned HTTP {status_code}'

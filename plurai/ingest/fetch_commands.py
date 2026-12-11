@@ -1,11 +1,10 @@
 """``plurai fetch policies`` and ``plurai fetch artifact``: backend-owned files to disk, never through a
 model's context.
 
-``fetch policies <eval_set_id> --out F`` syncs a local policy mirror from
-``GET /eval-sets/{id}/policies.yaml``. That route serves whatever is on disk, and during an open
-edit session that is the session's working DRAFT, byte for byte indistinguishable from the promoted
-set. The backend says which in the policies-state response header (``STATE_HEADER``; ``promoted``, ``draft``, or ``unknown``
-when it has no session store) and names the session in the edit-session header (``SESSION_HEADER``); this command is
+``fetch policies --workspace-id W --eval-sha S --out F`` syncs a local policy mirror from the eval commit, read from
+``GET /workspaces/{W}/evals/{S}/policies.yaml`` (the flag names of the run address). An eval set is named by a workspace and a
+commit, never by half of that address. A commit is never a draft, and the route says so with the policies-state response header
+(``STATE_HEADER``; ``promoted``, ``draft``, or ``unknown``) and the edit-session header (``SESSION_HEADER``); this command is
 the one reader of that pair. A draft is refused and ``F`` left untouched, because a draft is the
 content that must not become the file an operator reviews; ``--allow-draft`` writes it for a caller
 that wants the draft on purpose (a scratch copy). ``unknown`` and a missing header (a backend that
@@ -14,8 +13,9 @@ predates it, reported as ``absent``) both write, with a WARNING. stdout is exact
 header value reads as ``unknown``. An empty 2xx body is refused: no promoted eval set is empty,
 and writing one would leave a zero-byte mirror through the success path.
 
-``fetch artifact <id> <relpath>... (--dir D | --out F)`` downloads files through
-``GET /artifacts/{id}/files/{relpath}``: each to ``D/<relpath>``, or the single one to ``F``.
+``fetch artifact <id> <relpath>... (--dir D | --out F)`` downloads the files of a corpus through
+``GET /artifacts/{id}/files/{relpath}``: each to ``D/<relpath>``, or the single one to ``F``. An env, a scenario set and an eval set
+have no id route; their commits are read through the MCP ``fetch_artifact`` tool.
 stdout is one line per file, ``wrote <path>`` or ``missing <relpath>``, so a caller can fall back
 per file; ``<path>`` is ``--out`` verbatim or ``<dir>/<relpath>``, never normalised. The route
 answers a file it does not have with a 404 carrying its own ``{"error": ...}`` body; a 404 or 405
@@ -75,7 +75,9 @@ from urllib.parse import quote
 import httpx
 
 from plurai import client_handshake, exit_codes
+from plurai.artifact_address import commit_path
 from plurai.customer_safe import response_json
+from plurai.policies_answer import SESSION_HEADER, STATE_HEADER, STATES, header_value
 from plurai.atomic_write import write_atomic
 from plurai.ingest._command import (
     TRANSIENT_STATUS_CODES,
@@ -90,9 +92,6 @@ from plurai.ingest._command import (
 )
 
 
-STATE_HEADER = 'X-Plurai-Policies-State'
-SESSION_HEADER = 'X-Plurai-Edit-Session'
-STATES = ('promoted', 'draft', 'unknown')
 ATTEMPT_SECONDS = 60.0
 RETRY_DELAY_SECONDS = 1.0
 ATTEMPTS = 3
@@ -127,21 +126,32 @@ def _write(dest: Path, content: bytes) -> None:
         raise CommandError(exit_codes.TRANSPORT, f'could not write {dest} ({error.strerror}); it was left untouched') from error
 
 
-def _header(response: httpx.Response, name: str) -> str:
-    """The last value of a header, trimmed; names match case-insensitively, as proxies re-case them."""
-    values = response.headers.get_list(name)
-    return values[-1].strip() if values else ''
+def policies_route(workspace_id: str | None, eval_sha: str | None) -> tuple[str, str]:
+    """The route and the name of the eval commit it serves, for a workspace and an eval commit.
+
+    Raises:
+        CommandError: 64 when the commit is named by neither flag, or by half of the address.
+    """
+    named = {'--workspace-id': workspace_id, '--eval-sha': eval_sha}
+    given = [flag for flag, value in named.items() if value is not None]
+    if not given:
+        raise CommandError(exit_codes.USAGE, 'name the eval commit by --workspace-id and --eval-sha')
+    if len(given) < len(named):
+        raise CommandError(exit_codes.USAGE, f'an eval commit needs {" and ".join(named)}; only {given[0]} was given')
+    if not (workspace_id or '').strip() or not (eval_sha or '').strip():
+        raise CommandError(exit_codes.USAGE, '--workspace-id and --eval-sha must not be empty')
+    return commit_path(workspace_id or '', 'evals', eval_sha or '', 'policies.yaml'), f'eval commit {workspace_id}@{eval_sha}'
 
 
-async def fetch_policies(eval_set_id: str, out: Path, allow_draft: bool, err: TextIO, transport: httpx.AsyncBaseTransport | None = None) -> str:
-    """Fetch, classify and write; return the state word for stdout.
+async def fetch_policies(route: str, subject: str, out: Path, allow_draft: bool, err: TextIO, *, transport: httpx.AsyncBaseTransport | None = None) -> str:
+    """Fetch the policies at ``route`` (:func:`policies_route`), classify and write; return the state word for stdout.
 
     Raises:
         CommandError: per the ``fetch policies`` exit table.
     """
     base, token = resolve_target()
     async with client(base, token, ATTEMPT_SECONDS, transport) as http:
-        response = await _get(http, f'/eval-sets/{quote(eval_set_id, safe="")}/policies.yaml')
+        response = await _get(http, route)
     url = response.url
     if response.status_code == client_handshake.UPGRADE_STATUS:
         raise upgrade_required(response)
@@ -156,13 +166,13 @@ async def fetch_policies(eval_set_id: str, out: Path, allow_draft: bool, err: Te
             exit_codes.TRANSPORT,
             f'HTTP {response.status_code} but the body is EMPTY: refusing to write a zero-byte policy set over {out}. Nothing was changed.',
         )
-    raw = _header(response, STATE_HEADER)
-    state = raw if raw in STATES else ('absent' if not raw else 'unknown')
-    session = _header(response, SESSION_HEADER) or '<unnamed>'
+    raw = header_value(response, STATE_HEADER)
+    state = raw if raw in STATES else ('absent' if raw is None else 'unknown')
+    session = header_value(response, SESSION_HEADER) or '<unnamed>'
     if state == 'draft' and not allow_draft:
         raise CommandError(
             exit_codes.NOT_READY,
-            f'the backend says DRAFT: edit session {session} is still OPEN on eval set {eval_set_id} and nothing has been promoted. '
+            f'the backend says DRAFT: edit session {session} is still OPEN on {subject} and nothing has been promoted. '
             f'{out} was left untouched; end the session, then re-run.',
         )
     if state == 'draft':
@@ -186,10 +196,11 @@ async def fetch_policies(eval_set_id: str, out: Path, allow_draft: bool, err: Te
 
 
 def run_fetch_policies(
-    eval_set_id: str,
     out: str,
     allow_draft: bool,
     *,
+    workspace_id: str | None = None,
+    eval_sha: str | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -197,11 +208,12 @@ def run_fetch_policies(
     """The ``plurai fetch policies`` command: returns its exit code."""
     err = stderr if stderr is not None else sys.stderr
     stdout = stdout if stdout is not None else sys.stdout
-    if not eval_set_id.strip() or not out:
-        say('fetch_policies', 'usage: plurai fetch policies <eval_set_id> --out <dest> [--allow-draft]', err)
-        return exit_codes.USAGE
+    usage = 'usage: plurai fetch policies --workspace-id W --eval-sha S --out <dest> [--allow-draft]'
     try:
-        state = asyncio.run(fetch_policies(eval_set_id, Path(out), allow_draft, err, transport))
+        if not out:
+            raise CommandError(exit_codes.USAGE, usage)
+        route, subject = policies_route(workspace_id, eval_sha)
+        state = asyncio.run(fetch_policies(route, subject, Path(out), allow_draft, err, transport=transport))
     except CommandError as error:
         say('fetch_policies', str(error), err)
         if error.code == exit_codes.NOT_READY:
@@ -375,4 +387,4 @@ def run_fetch_artifact(
         return exit_codes.TRANSPORT
 
 
-__all__ = ['artifact_destinations', 'fetch_artifact', 'fetch_policies', 'run_fetch_artifact', 'run_fetch_policies']
+__all__ = ['artifact_destinations', 'fetch_artifact', 'fetch_policies', 'policies_route', 'run_fetch_artifact', 'run_fetch_policies']

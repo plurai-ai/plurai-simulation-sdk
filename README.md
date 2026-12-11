@@ -52,11 +52,11 @@ install only what you use.
 2. **Check who you are.** `plurai login --status` names the backend, the organization, the user, and the key's name and
    expiry. It never prints the key.
 
-3. **Run a first simulation.** With a `simulate.py` for your agent and a scenario set on the backend:
+3. **Run a first simulation.** With a `simulate.py` for your agent and a scenario commit of a workspace on the backend:
 
    ```bash
    plurai-run-simulation \
-     --scenario-set-id <scenario set id> \
+     --workspace-id <workspace id> --scenario-sha <scenario commit> \
      --agent-module-path plurai_sim/simulate.py \
      --out runs/first
    ```
@@ -162,7 +162,7 @@ services, nothing writable outside the scenario's own folders, and no toolchain 
 when the agent does not need the network to do its work, or when you want the tightest isolation a run can have.
 
 ```bash
-PLURAI_SANDBOX=strict plurai-run-simulation --scenario-set-id <id> --agent-module-path plurai_sim/simulate.py --out runs/strict
+PLURAI_SANDBOX=strict plurai-run-simulation --workspace-id <id> --scenario-sha <sha> --agent-module-path plurai_sim/simulate.py --out runs/strict
 ```
 
 Any other value of `PLURAI_SANDBOX`, or none, selects the permissive profile.
@@ -244,8 +244,10 @@ The CI commands (`plurai ci` and `plurai suite`) differ in three exits, so a CI 
 The names are constants in `plurai.exit_codes`. A run that completed with failing policies exits 1 unless something more
 specific applies; a run summary's `exit_code` field carries the same number.
 
-A run stops with 11 when a hosted mock cannot answer in a way no retry changes: the token is rejected (`auth`), the mock
-env is not deployed (`not_deployed`) or the url is not a mock (`not_a_mock`). Nothing new starts, the running scenarios
+A run stops with 11 when a hosted mock cannot answer in a way no retry changes: the token is rejected (`auth`), the workspace
+holds no such env commit (`not_deployed`), the backend refuses the mock's address (`address_refused`), the path of a call
+(`path_refused`), the commit's contract check (`smoke_failed`) or the start of its mock (`start_failed`), or the url is not a
+mock (`not_a_mock`). Nothing new starts, the running scenarios
 are cancelled, no score is reported, and stderr names what to change. `run_summary.json` then carries an `aborted` block
 (`reason`, `cause`, `scenario`, `tool`, `status_code`, `remedy`) and no policy verdict. A dropped connection is retried
 and does not stop the run.

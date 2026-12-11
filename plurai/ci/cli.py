@@ -26,7 +26,7 @@ from plurai import client_handshake
 from plurai.ci.backend import Backend, BackendUnreachable, TokenRefused, TokenRejected, UpgradeRefused
 from plurai.ci.gitrepo import merge_base_with_default_branch
 from plurai.ci.config import Refusal, check_offline, today_utc
-from plurai.ci.online import StopRun, check_credits, check_ids, check_smoke_names, stop_for
+from plurai.ci.online import StopRun, check_credits, check_smoke_names, check_suite, stop_for
 from plurai.ci.overrides import plan_overrides
 from plurai.ci.run import SELECTIONS, VISIBILITIES, RunArgs, run_ci
 from plurai.report import Stopped, override_note_text
@@ -69,7 +69,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         return exit_codes.REFUSED
     backend = Backend(endpoint.url, endpoint.token or '')
     try:
-        suite = check_ids(backend, offline.ids)
+        suite = check_suite(backend, offline.address)
         check_credits(backend)
         check_smoke_names(suite, offline.config.smoke)
     except StopRun as stop:
@@ -87,6 +87,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         today=today_utc(),
         smoke=offline.config.smoke,
     )
+    for note in suite.notes:
+        print(f'note: {note}')
     for note in plan.notes:
         print(f'note: {override_note_text(note)}')
     print('ci.yaml, the committed ids and the backend agree (online rules).')
@@ -109,11 +111,11 @@ def _cmd_suite_diff(args: argparse.Namespace) -> int:
         print('plurai suite diff: no base: pass --base <ref>, or run it in a repository with a default branch', file=sys.stderr)
         return exit_codes.REFUSED
     try:
-        base_ids = suite_module.base_ids_at(workdir, base, offline.config)
+        base_ids = suite_module.base_commits_at(workdir, base, offline.config)
     except suite_module.BaseUnreadable as error:
         print(f'plurai suite diff: refused: {error}', file=sys.stderr)
         return exit_codes.REFUSED
-    head_ids = suite_module.ids_map(offline.ids)
+    head_ids = suite_module.suite_commits(offline.address)
     if base_ids == head_ids:
         print('The committed ids are the same as at the base: no suite changes.')
         return exit_codes.OK
@@ -199,10 +201,11 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-a
     validate = verbs.add_parser(
         'validate',
         help="Check ci.yaml and the committed ids (offline), and with --online the backend's view of them.",
-        description='Offline: the five ci.yaml keys, tags, override selectors and ties, the smoke list, agent.env names, id files, the env '
-        'alias and the SDK pin; exit 65 with a message that names the fix. --online also needs PLURAI_TOKEN (and PLURAI_URL for another backend than '
-        'production): ids exist and link within their lineage, credit, smoke names. Exit codes: 0 valid; 65 refused, a bad command line included; '
-        '20 no token or an unreachable backend; 77 token rejected or refused; 10 the backend refuses this SDK version.',
+        description='Offline: the five ci.yaml keys, tags, override selectors and ties, the smoke list, agent.env names, the workspace manifest '
+        '(workspace id and three commits), the corpus id file, the env alias and the SDK pin; exit 65 with a message that names the fix. '
+        '--online also needs PLURAI_TOKEN (and PLURAI_URL for another backend than production): the committed commits exist and the scenario '
+        'and eval commits were checked as a pair, corpus ids exist, credit, smoke names. Exit codes: 0 valid; 65 refused, a bad command line '
+        'included; 20 no token or an unreachable backend; 77 token rejected or refused; 10 the backend refuses this SDK version.',
     )
     validate.add_argument('--online', action='store_true', help='Also run the rules that need the backend.')
     validate.set_defaults(func=_cmd_validate)

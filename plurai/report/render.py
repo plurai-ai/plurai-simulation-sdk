@@ -16,6 +16,7 @@ from datetime import date
 from typing import Final, Literal
 
 from plurai import client_handshake, exit_codes
+from plurai.artifact_address import commit_label
 from plurai.report.outcome import CLASS_ORDER, INVALID_CLASS, REGRESSION_SCENARIO_PREFIX, REGRESSION_TAG, NotMeasuredClass
 from plurai.report.run import (
     CAUSES,
@@ -149,10 +150,11 @@ _CUT_POINTER = 'cut to fit the job summary limit; the full list is in report.md'
 CANCELLED_LEAD: Final = 'not measured: the run was cancelled'
 CANCELLED_FIX: Final = 'The job was cancelled, for example by a newer push. Run the job again to measure it.'
 
-#: The remedy for a committed id that is missing or does not link to the others, and the one for an id the backend does not hold.
-IDS_FIX: Final = 'commit ids that exist on the backend and link to each other.'
+#: The remedy for a committed commit or corpus id that is missing, and the one for one the backend does not hold.
+COMMITS_FIX: Final = 'commit a workspace manifest whose commits exist on the backend, and corpus ids that exist and are published.'
+ADDRESS_REFUSED_FIX: Final = 'the workspace id of the workspace manifest must be the plain name of a workspace, and each commit a full 40-digit sha.'
 NOT_ON_BACKEND_FIX: Final = (
-    f'not found on this backend: check that `PLURAI_TOKEN` is for the org that owns the suite, and that the box still holds it. Otherwise {IDS_FIX}'
+    f'not found on this backend: check that `PLURAI_TOKEN` is for the org that owns the suite, and that the box still holds it. Otherwise {COMMITS_FIX}'
 )
 
 
@@ -232,7 +234,7 @@ class Stopped:
         return cls(CANCELLED_LEAD, f'Nothing was measured. {CANCELLED_FIX}')
 
     @classmethod
-    def ids_unavailable(cls, why: str, detail: str, *, fix: str = IDS_FIX) -> Stopped:
+    def suite_unavailable(cls, why: str, detail: str, *, fix: str = COMMITS_FIX) -> Stopped:
         """A committed id is missing on the backend or does not link to the other committed ids: ``why`` in a few words for the
         heading, ``detail`` with the ids, ``fix`` the remedy when the default does not say enough. A new run cannot fix it, so the
         class is suite."""
@@ -242,8 +244,18 @@ class Stopped:
     def not_on_backend(cls, kind: str, artifact_id: str) -> Stopped:
         """A committed id is not found on the backend the token reaches: the suite may be wrong, and so may the token's org or a
         box that was rebuilt empty."""
-        return cls.ids_unavailable(
+        return cls.suite_unavailable(
             f'the committed {kind} is not on the backend', f'the committed {kind} {artifact_id} is not on the backend', fix=NOT_ON_BACKEND_FIX
+        )
+
+    @classmethod
+    def address_refused(cls, kind: str, workspace_id: str, sha: str) -> Stopped:
+        """The backend refused the address of a committed commit (the workspace id is not a plain workspace name): an answer that no
+        retry changes and that is not an outage. The manifest is what to change."""
+        return cls.suite_unavailable(
+            f'the workspace of the committed {kind} is refused',
+            f'the backend refused the address of the committed {kind} {commit_label(workspace_id, sha)}',
+            fix=ADDRESS_REFUSED_FIX,
         )
 
     @classmethod
@@ -1158,7 +1170,7 @@ def _notes(ctx: _Context) -> list[str]:
         if ctx.counts.quarantine_capped:
             notes.append(f'more than {QUARANTINE_CAP_PERCENT}% of the selected gating scenarios are quarantined, so the run is not measured: suite')
     if any(NEEDS_REDEPLOY in c.causes for c in ctx.cells):
-        notes.append('the mock environment needs a redeploy and is not retried: run `/use-env`')
+        notes.append('the workspace holds no such mock environment commit and it is not retried: name one it holds in the workspace manifest (`env_sha`)')
     notes += [f'cause {_md(cause)} is not one this report knows; its trials are counted as infra' for cause in run.unknown_causes]
     notes += [f'tier {_md(tier)} is not one this report knows; its scenario × policy are gating and not measured: infra' for tier in run.unknown_tiers]
     notes += _crash_notes(ctx.cells)

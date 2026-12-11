@@ -77,13 +77,6 @@ READINESS_BOUND_SECONDS = 300.0
 #: Poll cadence inside the gate.
 READINESS_POLL_INTERVAL_SECONDS = 3.0
 
-#: The ``/mock`` 503 that will NOT self-heal: an env held because an interrupted
-#: edit session still owes a finalize, i.e. blocked on a HUMAN up to the session
-#: TTL. Same body shape as the ``restarting`` 503 that clears in seconds, so
-#: without this discriminator the gate would wait out its whole bound on a
-#: condition no amount of waiting resolves — and then misattribute the failure.
-MOCK_HOLD_CODE = 'awaiting_edit_finalize'
-
 
 class RedriveTrigger(StrEnum):
     """The typed signal that classified a failure as re-drivable.
@@ -389,12 +382,10 @@ async def wait_until_ready(
        box without that endpoint never answers 200, the bound expires, and the
        caller surfaces the original failure with the budget unspent.
     2. connect mode only — the scenario's mock route stops answering 503. The box
-       redeploys mock envs asynchronously after boot, so ``/health`` can be green
+       starts the mock of an env commit on its first request, so ``/health`` can be green
        while the mock the agent needs is still coming up.
 
-    Returns ``True`` when both hold, ``False`` on expiry or on the
-    ``awaiting_edit_finalize`` hold — a 503 that is blocked on a human and would
-    otherwise consume the entire bound before failing anyway.
+    Returns ``True`` when both hold, ``False`` on expiry.
 
     The two timing knobs resolve from the module constants HERE rather than as
     default arguments: a default binds its value at import, which would freeze the
@@ -408,8 +399,6 @@ async def wait_until_ready(
     if mock_mode != 'connect' or not mock_service_url:
         return True
 
-    hold_seen = False
-
     # Probe the mock's OWN /health, the same endpoint ``plurai.configure`` verifies
     # at scenario start. Probing the route root would answer 404 from a perfectly
     # live mock (it serves no ``/`` route), which reads as "not 503, go" — true, but
@@ -417,26 +406,13 @@ async def wait_until_ready(
     mock_health_url = mock_service_url.rstrip('/') + '/health'
 
     async def _mock_ready() -> bool:
-        nonlocal hold_seen
-        status, code = await client.probe_url(mock_health_url)
-        if status == 503 and code == MOCK_HOLD_CODE:
-            hold_seen = True
-            return True  # break out of the poll; the caller checks hold_seen
-        # ANY non-503 answer means the route has stopped redeploying. A 410 or a
+        status, _ = await client.probe_url(mock_health_url)
+        # ANY non-503 answer means the route has a mock to serve it (the 503 is ``ports_exhausted``, which clears). A 410 or a
         # 502 here is a real, differently-shaped problem — let the re-driven run
         # hit it and report it properly rather than time out with a vaguer error.
         return status is not None and status != 503
 
-    ready = await _poll_until(_mock_ready, deadline=deadline, poll_interval=poll_interval, what=f'mock route {mock_service_url}')
-    if hold_seen:
-        logger.warning(
-            'mock route %s is holding for an unfinalized edit session (503 %s) — not waiting it out; '
-            'that hold clears only when the edit session is finalized, abandoned, or expires.',
-            mock_service_url,
-            MOCK_HOLD_CODE,
-        )
-        return False
-    return ready
+    return await _poll_until(_mock_ready, deadline=deadline, poll_interval=poll_interval, what=f'mock route {mock_service_url}')
 
 
 async def _poll_until(

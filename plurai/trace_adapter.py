@@ -557,7 +557,7 @@ def _read_document(name: str, workspace_root: str | Path) -> tuple[AdapterDocume
         searched = ', '.join(str(path) for path in candidates)
         raise AdapterError(
             f'unknown source format {name!r}. This SDK can read {known}. An adapter for a format not on that list is a YAML '
-            f'mapping document committed to the workspace — none was found at: {searched}.'
+            f'mapping document committed to the project folder — none was found at: {searched}.'
         )
     if len(present) > 1:
         # Mirrors the posture rule: two config files that disagree fail closed rather than letting

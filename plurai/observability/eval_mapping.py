@@ -290,7 +290,8 @@ SCENARIO_METADATA_ALLOWED_KEYS: tuple[str, ...] = (
 # on every sink, and these are what tell its records apart even when a sink's project is shared.
 # ``run_id`` is the per-invocation run handle (the ``run_name`` in ``run_summary.json`` and in
 # the transcript metadata), ``scenario_id`` / ``scenario_folder`` name the scenario the way the
-# runner addresses it, ``scenario_set_id`` the set it belongs to and ``sdk_version`` the build
+# runner addresses it, ``workspace_id`` and the commit of each artifact kind the run used (``scenario_sha``,
+# ``eval_sha``, ``env_sha``) the suite it belongs to and ``sdk_version`` the build
 # that ran it: together they join a trace in the vendor UI back to the local run artifacts. Both
 # scenario keys ride because readers search the trace store by either spelling.
 RUN_FACT_KEYS: tuple[str, ...] = (
@@ -302,7 +303,10 @@ RUN_FACT_KEYS: tuple[str, ...] = (
     'run_id',
     'scenario_id',
     'scenario_folder',
-    'scenario_set_id',
+    'workspace_id',
+    'scenario_sha',
+    'eval_sha',
+    'env_sha',
     'sdk_version',
 )
 

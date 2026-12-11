@@ -531,7 +531,7 @@ class FactDependents:
 
         * regeneration RENAMES LLM-named flow ids (few of them survive a
           rebuild), so every eval scoped by ``target_flows`` / ``current_elements`` on a
-          REBUILT scenario silently unscopes — a set strictly larger than this map. ``relink_eval_scenario_set``
+          REBUILT scenario silently unscopes — a set strictly larger than this map. ``eval_coverage_audit``
           reports the dead guards; it does not repair them, so they have to be routed into the
           amendment loop by hand.
         * a rebuilt scenario's content hash misses its solvability stamp, so it needs a fresh
@@ -554,9 +554,9 @@ class FactDependents:
                 *lines,
                 '',
                 'After the rebuild, and BEFORE scoring anything:',
-                '  1. relink_eval_scenario_set(eval_set_id, <new scenario_set_id>) — regeneration renames LLM-named flow ids, '
-                'so every eval scoped by target_flows / current_elements on a rebuilt '
-                'scenario unscopes and grades nothing. Relink REPORTS the dead guards; it does not repair them — route each '
+                '  1. get_pair_check(workspace_id, <new scenario_sha>, eval_sha, run=true) — check the eval commit against the rebuilt scenario '
+                'commit. Regeneration renames LLM-named flow ids, so every eval scoped by target_flows / current_elements on a rebuilt '
+                'scenario unscopes and grades nothing. The pair check REPORTS the dead guards; it does not repair them — route each '
                 'into /edit-evals.',
                 "  2. Expect a PARTIAL RE-QUALIFICATION: a rebuilt scenario's content hash misses its solvability stamp, so it needs a fresh passing run.",
             ]

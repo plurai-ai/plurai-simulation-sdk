@@ -52,6 +52,7 @@ body:
         - Claude Code
         - Codex
         - GitHub Copilot
+        - Cursor CLI
         - Other
         - Not using the plugin
     validations:

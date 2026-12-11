@@ -20,7 +20,6 @@ from plurai_mockenv._registry import _active_session_id
 from plurai._http_retry import RATE_LIMITED_STATUS
 from plurai._mocking.codecs import PayloadEncodeError, _plain, apply_payload_codecs
 from plurai._mocking.client import (
-    MOCK_503_AWAITING_EDIT_FINALIZE,
     MockServiceError,
     TransportFailure,
     transport_failure,
@@ -39,6 +38,7 @@ from plurai.capacity import (
     unavailable_block_of,
 )
 from plurai.credit import CREDIT_KINDS, CreditBlock, credit_block_from_body, credit_block_or_unknown
+from plurai.report.run import CAUSES, NEEDS_REDEPLOY
 
 logger = logging.getLogger(__name__)
 
@@ -126,12 +126,11 @@ def _is_restart_shaped(*, status_code: int | None, code: str | None, transport: 
     in-memory session, so a re-drive is the only way back to a full measurement.
 
     FALSE for everything else, because the re-drive budget must not be spent on a failure a re-drive
-    repeats: 401/403 is a token problem, 410 needs a ``deploy_env``, any other status is a hop in
-    front of the mock answering for it, a ``timeout`` is a slow mock that is still there, a
-    ``non_json`` 2xx is something that is not a plurai mock, and a 503 carrying
-    ``awaiting_edit_finalize`` is blocked on a human, not on a restart.
+    repeats: 401/403 is a token problem, 410 names a commit the workspace's env does not hold, any other status is a hop in
+    front of the mock answering for it, a ``timeout`` is a slow mock that is still there, and a
+    ``non_json`` 2xx is something that is not a plurai mock.
     """
-    if code in (MOCK_503_AWAITING_EDIT_FINALIZE, CAPACITY_CODE) or code in CREDIT_KINDS:
+    if code == CAPACITY_CODE or code in CREDIT_KINDS:
         return False
     return status_code == 503 or transport == 'refused'
 
@@ -141,7 +140,7 @@ def _is_restart_shaped(*, status_code: int | None, code: str | None, transport: 
 #: not the backend's credit answer.
 _CREDIT_STATUSES: frozenset[int] = frozenset({402, 503})
 #: The statuses a hop IN FRONT of the mock answers with when it could not get an answer from it —
-#: the hosted proxy's 502 (mock dead or over its bound) and 503 (restarting), a gateway's 504 — and
+#: the hosted proxy's 502 (mock dead or over its bound) and 503 (no free port for the mock), a gateway's 504 — and
 #: when it would not take the call right now: a 429 throttle. The mock itself answers every call with
 #: HTTP 200 and errors in-band, so none of these is the mock's. A 429 reaches here only after the
 #: client waited out its retry budget, so one more try later answers it; typed ``transport``, never
@@ -152,26 +151,37 @@ _GATEWAY_STATUSES: frozenset[int] = frozenset({502, 503, 504, RATE_LIMITED_STATU
 _TRANSPORT_DROPS: frozenset[TransportFailure] = frozenset({'refused', 'timeout', 'other'})
 #: The statuses that name their own cause; any other is :data:`MockRouteCause` ``not_a_mock``.
 _STATUS_CAUSES: dict[int, MockRouteCause] = {401: 'auth', 403: 'auth', 410: 'not_deployed'}
+#: The proxy's typed refusals, by status and code. Each is a cause of its own because each has its own remedy, and none is read as a
+#: gateway fault although the 502 shares a status with one: the proxy answered, and a repeat answers the same.
+_PROXY_REFUSAL_CAUSES: dict[tuple[int, str], MockRouteCause] = {
+    (400, 'mock_address_refused'): 'address_refused',
+    (400, 'mock_path_refused'): 'path_refused',
+    (409, 'mock_smoke_failed'): 'smoke_failed',
+    (502, 'mock_start_failed'): 'start_failed',
+}
 
 #: Whether one more try can answer, per cause: only a dropped transport. Everything else is the same
-#: answer on every try — a token, an undeployed env, a human's hold, a URL that is not a mock.
+#: answer on every try — a token, an env commit the backend does not hold, a URL that is not a mock.
 MOCK_ROUTE_CAUSE_TRANSIENT: dict[MockRouteCause, bool] = {
     'transport': True,
-    'held_for_edit': False,
     'auth': False,
     'not_deployed': False,
+    'address_refused': False,
+    'path_refused': False,
+    'smoke_failed': False,
+    'start_failed': False,
     'not_a_mock': False,
     'credit': False,
     'capacity': False,
     'unavailable': False,
 }
 
+#: The remedy of each route cause the report has no cause of its own for. The proxy's typed refusals read the report's cause
+#: (:data:`_REPORT_CAUSE_OF`), so the run's stop and the report's heading say the same thing.
 _MOCK_ROUTE_REMEDY: dict[MockRouteCause, str] = {
     'transport': 'the route to the mock dropped this call (a gateway error, or a refused, reset or timed-out connection) — '
     'a transient transport fault, not the mock env: re-run the scenario',
-    'held_for_edit': 'mock env held until an interrupted edit session is finalized — finish or abandon that session (waiting will not clear it)',
     'auth': 'the mock rejected the token: check PLURAI_TOKEN, or log in again with `plurai login` (the token must belong to the backend that hosts this mock)',
-    'not_deployed': 'the mock env is not deployed (or was redeployed): re-activate it with deploy_env',
     'not_a_mock': 'something that is not a plurai mock answered at the mock URL: check the mock URL and anything in front of it',
     'credit': 'the backend refused the mock call for credit: the run stops, and the stop message says what to do',
     'capacity': f'{BACKEND_REFUSED_PHRASE}: the run stops, and the stop message asks for a later try',
@@ -179,10 +189,26 @@ _MOCK_ROUTE_REMEDY: dict[MockRouteCause, str] = {
 }
 
 
+#: The key of the report's :data:`~plurai.report.run.CAUSES` that words each route cause the proxy refuses a mock call with.
+_REPORT_CAUSE_OF: dict[MockRouteCause, str] = {
+    'not_deployed': NEEDS_REDEPLOY,
+    'address_refused': 'address_refused',
+    'path_refused': 'path_refused',
+    'smoke_failed': 'smoke_failed',
+    'start_failed': 'start_failed',
+}
+
+
+def _route_remedy(cause: MockRouteCause) -> str:
+    """What to change so a mock call with this route cause is answered."""
+    if (key := _REPORT_CAUSE_OF.get(cause)) is not None:
+        known = CAUSES[key]
+        return f'{known.words}: {known.next_step}'
+    return _MOCK_ROUTE_REMEDY[cause]
+
+
 def mock_route_cause(*, status_code: int | None, code: str | None, transport: TransportFailure | None) -> MockRouteCause:
     """The :data:`MockRouteCause` of one unanswered ``/mock/execute`` call, from its typed status, code and transport."""
-    if code == MOCK_503_AWAITING_EDIT_FINALIZE:
-        return 'held_for_edit'
     if status_code in _CREDIT_STATUSES and code in CREDIT_KINDS:
         return 'credit'
     if code == CAPACITY_CODE:
@@ -191,17 +217,18 @@ def mock_route_cause(*, status_code: int | None, code: str | None, transport: Tr
         return 'capacity'
     if status_code is None:
         return 'transport' if transport in _TRANSPORT_DROPS else 'not_a_mock'
+    if (refusal := _PROXY_REFUSAL_CAUSES.get((status_code, code or ''))) is not None:
+        return refusal
     if status_code in _GATEWAY_STATUSES:
         return 'transport'
     return _STATUS_CAUSES.get(status_code, 'not_a_mock')
 
 
 #: The causes that stop a whole run. Each is the same answer on every try and for every scenario, so continuing would
-#: score the agent against tools that never worked. ``transport`` is excluded because one more try answers it, and
-#: ``held_for_edit`` because a human clears the hold and the run waits for it.
-ABORTING_ROUTE_CAUSES: frozenset[MockRouteCause] = frozenset({'auth', 'not_deployed', 'not_a_mock'})
-
-_MOCK_PATH_MARKER = '/mock/'
+#: score the agent against tools that never worked. ``transport`` is excluded because one more try answers it.
+ABORTING_ROUTE_CAUSES: frozenset[MockRouteCause] = frozenset(
+    {'auth', 'not_deployed', 'address_refused', 'path_refused', 'smoke_failed', 'start_failed', 'not_a_mock'}
+)
 
 
 def aborting_route_cause(call: Mapping[str, Any]) -> MockRouteCause | None:
@@ -246,31 +273,22 @@ def unavailable_block_of_call(call: Mapping[str, Any]) -> UnavailableBlock | Non
     return unavailable_block_from_record(call.get('unavailable'))
 
 
-def mock_location(mock_url: str | None) -> tuple[str | None, str | None]:
-    """``(url, env_id)`` of a mock URL, safe to print: scheme, host and path only, never userinfo, query or fragment.
-
-    ``env_id`` is the path segment after ``/mock/`` when the URL has one.
-    """
+def mock_location(mock_url: str | None) -> str | None:
+    """A mock URL as it is safe to print: scheme, host and path only, never userinfo, query or fragment; ``None`` for no usable URL."""
     if not mock_url:
-        return None, None
+        return None
     parts = urlsplit(mock_url)
     if not parts.scheme or not parts.hostname:
-        return None, None
+        return None
     host = parts.hostname if parts.port is None else f'{parts.hostname}:{parts.port}'
-    url = f'{parts.scheme}://{host}{parts.path}'
-    env_id = None
-    if _MOCK_PATH_MARKER in parts.path:
-        env_id = parts.path.split(_MOCK_PATH_MARKER, 1)[1].strip('/').split('/', 1)[0] or None
-    return url, env_id
+    return f'{parts.scheme}://{host}{parts.path}'
 
 
 def abort_remedy(cause: MockRouteCause, mock_url: str | None) -> str:
-    """What the operator changes so the mock answers, for a cause in :data:`ABORTING_ROUTE_CAUSES`, naming the env or URL involved."""
-    url, env_id = mock_location(mock_url)
-    remedy = _MOCK_ROUTE_REMEDY[cause]
-    if cause == 'not_deployed' and env_id:
-        return f'{remedy} (mock env {env_id})'
-    if cause in ('not_deployed', 'not_a_mock') and url:
+    """What the operator changes so the mock answers, for a cause in :data:`ABORTING_ROUTE_CAUSES`, naming the URL involved."""
+    url = mock_location(mock_url)
+    remedy = _route_remedy(cause)
+    if cause in ('not_deployed', 'address_refused', 'path_refused', 'smoke_failed', 'start_failed', 'not_a_mock') and url:
         return f'{remedy} (mock URL {url})'
     return remedy
 
@@ -290,7 +308,7 @@ def unanswered_call_remedy(call: UnansweredCall) -> str:
             'an older plurai in the agent interpreter (`PLURAI_CHILD_PYTHON`?) reported only a COUNT of stubbed tool calls: '
             'upgrade plurai there so each unanswered call is named with its status and remedy'
         )
-    return _MOCK_ROUTE_REMEDY[mock_route_cause(status_code=call.status_code, code=call.code, transport=call.transport)]
+    return _route_remedy(mock_route_cause(status_code=call.status_code, code=call.code, transport=call.transport))
 
 
 def _build_connection_error_types() -> tuple[type[BaseException], ...]:
@@ -489,7 +507,7 @@ def _resolve_mock_response(
         # runner writes, and the call is noted as a mock runtime fault — the same verdict as a mock
         # that answered with a runtime fault (below): the scenario did not measure the agent, so it
         # is not_valid. Its typed cause decides whether a re-run answers it (``transient``): a dropped
-        # transport does, a token / deploy / hold / wrong URL does not. ``restart_shaped`` is the
+        # transport does, a token / unknown commit / wrong URL does not. ``restart_shaped`` is the
         # narrower fact the mid-scenario re-drive reads (a restart that lost the seeded session).
         if isinstance(exc, MockServiceError):
             status_code, code, transport = exc.status_code, exc.code, exc.transport

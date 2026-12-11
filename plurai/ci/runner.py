@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from plurai._endpoints import Endpoint
+from plurai.artifact_address import RunAddress
 from plurai.ci.gitrepo import head_commit
 from plurai.gates.invocation import run_invocation
 
@@ -23,8 +24,8 @@ class PassPlan:
     """What one pass runs."""
 
     simulate: Path
-    scenario_set_id: str
-    eval_set_id: str
+    #: The workspace and the commit of each artifact kind the pass runs on.
+    address: RunAddress
     scenarios: Sequence[str]
     trials: int
     out: Path
@@ -44,12 +45,11 @@ def run_pass(plan: PassPlan, endpoint: Endpoint, *, version: str) -> int:
     from plurai.run_simulation import RunConfig, run_suite, settings_for_run  # noqa: PLC0415
 
     config = RunConfig(
-        scenario_set_id=plan.scenario_set_id,
         scenario_ids=list(plan.scenarios),
         agent_module_path=plan.simulate,
         out=plan.out,
         mock_service_url=plan.mock_service_url,
-        eval_set_id=plan.eval_set_id,
+        address=plan.address,
         max_turns=None,
         concurrency=4,
         upload_datasets=False,

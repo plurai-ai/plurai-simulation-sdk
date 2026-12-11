@@ -199,9 +199,8 @@ class CreateThreadRequest(BaseModel):
     """
     Inputs the client provides to spin up a fresh simulation thread.
 
-    Scenarios + eval-sets are referenced **by ID** and resolved from the server's
-    shared backend storage (where scenario and eval-set generation wrote them). This is
-    the single, location-agnostic path — there is no client-filesystem option.
+    Scenarios and eval sets are referenced by commit (``workspace_id`` + ``scenario_sha`` / ``eval_sha``) and read from the server's own artifact
+    history. There is no client-filesystem option.
 
     ``agent_opens`` is the bench's declared ``agent.io.opens: always`` — production's host
     ALWAYS opens the conversation. The thread then opens with no user message, whatever the
@@ -217,11 +216,11 @@ class CreateThreadRequest(BaseModel):
     inputs in ``initial_agent_context``. Absent: the opener's documents ride the opener when
     there is one, and stay in ``initial_agent_context`` when there is none.
 
-    ``env_id`` names the env the run talks to. The server renders the answerability fence the
-    judges grade under from the eval set's recorded authored surface; the env's declared tool surface is the fallback for a set recorded
-    without one. Absent, the id is read off
-    ``mock_service_url`` when that is the server's own ``/mock/<env_id>/`` path; a run with
-    neither grades unfenced.
+    ``workspace_id`` with ``scenario_sha`` / ``eval_sha`` / ``env_sha`` names the commit of each artifact the run uses (a request names a scenario
+    commit, and may name an evals commit and an env commit); the thread loads each from that commit, records the shas, and the finalize result
+    reports them. The env commit is also read off ``mock_service_url`` when that is the server's own ``/mock/<workspace_id>/<env sha>/`` path. The
+    server renders the answerability fence the judges grade under from the eval commit's recorded authored surface; the env commit's declared tool
+    surface is the fallback for a set recorded without one. A run with neither grades unfenced.
     """
 
     model_config = ConfigDict(
@@ -230,14 +229,15 @@ class CreateThreadRequest(BaseModel):
     agent_name: Annotated[str | None, Field(title='Agent Name')] = 'plurai-agent'
     agent_opens: Annotated[bool | None, Field(title='Agent Opens')] = False
     agent_version: Annotated[str, Field(min_length=1, title='Agent Version')]
-    env_id: Annotated[str | None, Field(title='Env Id')] = None
-    eval_set_id: Annotated[str | None, Field(title='Eval Set Id')] = None
+    env_sha: Annotated[str | None, Field(title='Env Sha')] = None
+    eval_sha: Annotated[str | None, Field(title='Eval Sha')] = None
     experiment_name: Annotated[str | None, Field(title='Experiment Name')] = None
     max_turns: Annotated[int | None, Field(ge=1, title='Max Turns')] = 5
     mock_service_url: Annotated[str | None, Field(title='Mock Service Url')] = None
     scenario_id: Annotated[str, Field(title='Scenario Id')]
-    scenario_set_id: Annotated[str, Field(title='Scenario Set Id')]
+    scenario_sha: Annotated[str | None, Field(title='Scenario Sha')] = None
     shape: Annotated[Literal['dialog', 'pipeline'] | None, Field(title='Shape')] = None
+    workspace_id: Annotated[str | None, Field(title='Workspace Id')] = None
 
 
 class CreditRefusal(BaseModel):
@@ -270,32 +270,6 @@ class CreditRefusal(BaseModel):
         Field(title='Code'),
     ]
     resets_at: Annotated[str | None, Field(title='Resets At')] = None
-
-
-class EvalSetPoliciesResponse(BaseModel):
-    """
-    Response for ``GET /eval-sets/{eval_set_id}/policies``.
-
-    ``state`` says WHICH BYTES answered: ``draft`` (an edit session is OPEN on this set, so
-    the names come from its mid-edit working copy, which ``end_edit_session`` may still
-    refuse), ``promoted`` (no session is open — the committed set that scores), or
-    ``unknown`` (this server has no edit-session store wired, so it cannot tell). The same
-    three values ``X-Plurai-Policies-State`` carries on the YAML route, on the
-    JSON route because THIS is the route the SDK preflights a run through, and a run launched
-    mid-session scores the draft.
-
-    ``state is None`` means the server PREDATES the field, which is a fourth thing and not
-    ``promoted``: absence must never read as "the committed set". ``edit_session_id`` is a
-    different matter — it is null on every ``promoted`` and ``unknown`` response by design, and
-    carries a value only alongside ``draft``, where it names the session to talk to.
-    """
-
-    model_config = ConfigDict(
-        extra='ignore',
-    )
-    edit_session_id: Annotated[str | None, Field(title='Edit Session Id')] = None
-    policies: Annotated[list[str] | None, Field(title='Policies')] = None
-    state: Annotated[str | None, Field(title='State')] = None
 
 
 class FailRequest(BaseModel):
@@ -376,6 +350,8 @@ class FinalizeResponse(BaseModel):
     aggregate_score: Annotated[float, Field(title='Aggregate Score')]
     backend: BackendStamp | None = None
     deferred_count: Annotated[int | None, Field(title='Deferred Count')] = 0
+    env_sha: Annotated[str | None, Field(title='Env Sha')] = None
+    eval_sha: Annotated[str | None, Field(title='Eval Sha')] = None
     final_world_state: Annotated[dict[str, Any] | None, Field(title='Final World State')] = None
     gate_authority: Annotated[dict[str, Any] | None, Field(title='Gate Authority')] = None
     inconclusive_count: Annotated[int | None, Field(title='Inconclusive Count')] = 0
@@ -386,7 +362,9 @@ class FinalizeResponse(BaseModel):
     per_turn_user_step_info: Annotated[dict[str, Any] | None, Field(title='Per Turn User Step Info')] = None
     policy_evaluation_results: Annotated[dict[str, Any] | None, Field(title='Policy Evaluation Results')] = None
     resume_fidelity: Annotated[dict[str, Any] | None, Field(title='Resume Fidelity')] = None
+    scenario_sha: Annotated[str | None, Field(title='Scenario Sha')] = None
     status: Annotated[Literal['completed', 'failed'], Field(title='Status')]
+    workspace_id: Annotated[str | None, Field(title='Workspace Id')] = None
 
 
 class InlineRowRef(BaseModel):
@@ -405,21 +383,22 @@ class InlineRowRef(BaseModel):
     list_field: Annotated[str, Field(title='List Field')]
 
 
-class MockPathRefusedResponse(BaseModel):
+class MockAddressRefusedResponse(BaseModel):
     """
-    The body of a ``/mock/<env_id>`` call whose PATH the proxy refuses, answered 400 with ``code='mock_path_refused'``. It is
-    never a 404: the refusal is the proxy's, not the service's, so an agent can tell it from the mock's own "no such route".
-    Only a path the proxy and the mock could read two ways is refused (a ``.`` / ``..`` segment, a control character, a
-    separator or delimiter such as a backslash, ``?``, ``#`` or ``;``, a surviving ``%``, or a route only the box calls); a name
-    with a space, an apostrophe, parentheses or a non-ASCII letter is forwarded. ``reason`` is the class: ``dot_segment``,
-    ``control_character``, ``reserved_character``, ``percent`` or ``internal_route``.
+    The body of a ``/mock/<workspace_id>/<env sha>/`` call the proxy refuses with 400. ``code='mock_address_refused'``: the address is not a
+    plain workspace name and the full sha of a commit (an address built from an env id is not served). ``code='mock_path_refused'``: the
+    path after the sha is one the proxy and the mock could read two ways (a ``.`` / ``..`` segment, a control character, a separator or
+    delimiter such as a backslash, ``?``, ``#`` or ``;``, a surviving ``%``, or a route only the box calls); a name with a space, an
+    apostrophe, parentheses or a non-ASCII letter is forwarded. It is never a 404, so an agent can tell the refusal from the mock's own "no
+    such route". ``reason`` names the class of a refused path: ``dot_segment``, ``control_character``, ``reserved_character``, ``percent``
+    or ``internal_route``.
     """
 
     model_config = ConfigDict(
         extra='ignore',
     )
-    code: Annotated[Literal['mock_path_refused'], Field(title='Code')]
-    env_id: Annotated[str, Field(title='Env Id')]
+    code: Annotated[Literal['mock_address_refused', 'mock_path_refused'], Field(title='Code')]
+    env_sha: Annotated[str, Field(title='Env Sha')]
     error: Annotated[str, Field(title='Error')]
     reason: Annotated[
         Literal[
@@ -428,33 +407,37 @@ class MockPathRefusedResponse(BaseModel):
             'reserved_character',
             'percent',
             'internal_route',
-        ],
+        ]
+        | None,
         Field(title='Reason'),
-    ]
+    ] = None
+    workspace_id: Annotated[str, Field(title='Workspace Id')]
 
 
-class MockUnavailableResponse(BaseModel):
+class MockCommitRefusedResponse(BaseModel):
     """
-    The body of a ``/mock/<env_id>`` call the proxy cannot serve, answered 410 or 503. A client branches on ``code``, never on
-    the prose: ``restarting`` (503) heals in seconds, so retry; ``awaiting_edit_finalize`` (503) waits on an edit session;
-    ``needs_redeploy`` (410) needs the env deployed again; ``unknown_env`` (410) names an id this backend does not hold, so only
-    the right id or a new generation helps. ``restart_count`` and ``last_deploy_error`` are the env's own record of its
-    automatic redeploys. ``edit_session_started_at`` (UTC, ISO 8601) is set on ``awaiting_edit_finalize`` when a live edit
-    session holds the env: the time that session was opened.
+    The body of a ``/mock/<workspace_id>/<env sha>/`` call the proxy cannot serve. A client branches on ``code``, never on the prose:
+    ``unknown_commit`` (410) names a workspace whose env holds no such commit; ``mock_smoke_failed`` (409) says the commit fails the env
+    contract check on this backend build, with ``failed_checks``; ``mock_start_failed`` (502) says the mock did not start; ``ports_exhausted``
+    (503) says every port for mocks is held by a request in flight, so retry.
     """
 
     model_config = ConfigDict(
         extra='ignore',
     )
     code: Annotated[
-        Literal['restarting', 'awaiting_edit_finalize', 'needs_redeploy', 'unknown_env'],
+        Literal[
+            'unknown_commit',
+            'mock_smoke_failed',
+            'mock_start_failed',
+            'ports_exhausted',
+        ],
         Field(title='Code'),
     ]
-    edit_session_started_at: Annotated[str | None, Field(title='Edit Session Started At')] = None
-    env_id: Annotated[str, Field(title='Env Id')]
+    env_sha: Annotated[str, Field(title='Env Sha')]
     error: Annotated[str, Field(title='Error')]
-    last_deploy_error: Annotated[str | None, Field(title='Last Deploy Error')] = None
-    restart_count: Annotated[int | None, Field(title='Restart Count')] = None
+    failed_checks: Annotated[list[str] | None, Field(title='Failed Checks')] = None
+    workspace_id: Annotated[str, Field(title='Workspace Id')]
 
 
 class Overrule(BaseModel):
@@ -470,6 +453,30 @@ class Overrule(BaseModel):
     fingerprint: Annotated[str, Field(title='Fingerprint')]
     gate_id: Annotated[str, Field(title='Gate Id')]
     reason: Annotated[str, Field(title='Reason')]
+
+
+class PairFindings(BaseModel):
+    """
+    What the coverage checks say about one pair: the scenario commit and the eval commit that grade it.
+
+    The checks (guard and flow-scope coverage, premise, memory probe, knowledge mandate, source fidelity, ledger drift) read both commits and
+    change neither. An empty list is a clean result only when ``population_readable`` is true and the family is in ``measured``: a check whose
+    input could not be read is named in ``unmeasured`` and its earlier finding stays unretracted.
+    """
+
+    model_config = ConfigDict(
+        extra='ignore',
+    )
+    checked_at: Annotated[str, Field(title='Checked At')]
+    dead_flow_scopes: Annotated[dict[str, str] | None, Field(title='Dead Flow Scopes')] = None
+    dead_guards: Annotated[dict[str, str] | None, Field(title='Dead Guards')] = None
+    eval_sha: Annotated[str, Field(title='Eval Sha')]
+    measured: Annotated[list[str] | None, Field(title='Measured')] = None
+    population_readable: Annotated[bool, Field(title='Population Readable')]
+    scenario_sha: Annotated[str, Field(title='Scenario Sha')]
+    unmeasured: Annotated[list[str] | None, Field(title='Unmeasured')] = None
+    warnings: Annotated[list[str] | None, Field(title='Warnings')] = None
+    workspace_id: Annotated[str, Field(title='Workspace Id')]
 
 
 class PrdExcerptSize(BaseModel):
@@ -615,6 +622,22 @@ class SerializedMessage(BaseModel):
     tool_call_id: Annotated[str | None, Field(title='Tool Call Id')] = None
     tool_calls: Annotated[list[dict[str, Any]] | None, Field(title='Tool Calls')] = None
     type: Annotated[str, Field(title='Type')]
+
+
+class ServedTree(BaseModel):
+    """
+    The tree a mock of an env commit serves, and the backend build that serves it.
+
+    ``tree_digest`` is the digest of the commit's ``simulation_env/`` tree (caches and server-derived
+    files excluded) and ``source_id`` the backend build's source stamp. A ``contract_report.json``
+    whose own ``tree_digest`` and ``source_id`` equal these measured exactly that mock.
+    """
+
+    model_config = ConfigDict(
+        extra='ignore',
+    )
+    source_id: Annotated[str, Field(title='Source Id')]
+    tree_digest: Annotated[str, Field(title='Tree Digest')]
 
 
 class TerminalReason(
@@ -850,6 +873,8 @@ class ArtifactReadDetail(BaseModel):
     else. ``ingestion_posture`` and a per-scenario ``scenarios`` list are on a scenario set;
     ``ingestion_posture`` is ``null`` when the set was generated ungrounded or its ledger version
     is not held. ``policy_tiers`` is on an eval set, ``null`` when its policies cannot be loaded.
+    ``served_tree`` is on an env commit read at ``GET /workspaces/{workspace_id}/env/{sha}``: the tree
+    a mock of that commit serves and the build, ``null`` when the commit holds no tree.
     ``documents`` is on a published corpus: its source documents sorted by name, ``[]`` when it holds
     none and ``null`` when its graph cannot be read or its content has drifted from the published digest;
     absent on every other kind and while the corpus is still being built.
@@ -866,6 +891,7 @@ class ArtifactReadDetail(BaseModel):
     pinned_digest_drift: Annotated[bool | None, Field(title='Pinned Digest Drift')] = None
     policy_tiers: Annotated[list[ArtifactPolicyTier] | None, Field(title='Policy Tiers')] = None
     scenarios: Annotated[list[ArtifactScenarioSolvability] | None, Field(title='Scenarios')] = None
+    served_tree: ServedTree | None = None
 
 
 class ArtifactReadResponse(BaseModel):
@@ -904,6 +930,25 @@ class ArtifactReadResponse(BaseModel):
     status: Annotated[str, Field(title='Status')]
     terminal_reason: Annotated[TerminalReason | None, Field(title='Terminal Reason')] = None
     unavailable: Annotated[dict[str, str] | None, Field(title='Unavailable')] = None
+
+
+class CommitScenarioSetResponse(BaseModel):
+    """
+    Response for ``GET /workspaces/{workspace_id}/scenarios/{sha}/scenario-set`` — the content of ONE commit of a
+    workspace's scenarios artifact, for client-side dataset upload.
+
+    KEY-FREE: scenario content only, no sink credentials. A commit never changes, so it carries no generation ``status``: it is whole.
+    """
+
+    model_config = ConfigDict(
+        extra='ignore',
+    )
+    dataset_description: Annotated[str | None, Field(title='Dataset Description')] = ''
+    dataset_metadata: Annotated[dict[str, Any] | None, Field(title='Dataset Metadata')] = None
+    dataset_name: Annotated[str, Field(title='Dataset Name')]
+    scenarios: Annotated[list[ScenarioUploadEntry] | None, Field(title='Scenarios')] = None
+    sha: Annotated[str, Field(title='Sha')]
+    workspace_id: Annotated[str, Field(title='Workspace Id')]
 
 
 class CreateThreadResponse(BaseModel):
@@ -1156,6 +1201,25 @@ class InputDocStashResponse(BaseModel):
     warnings: Annotated[list[str] | None, Field(title='Warnings')] = None
 
 
+class PairCheckResponse(BaseModel):
+    """
+    Response of ``GET`` and ``POST /workspaces/{workspace_id}/scenarios/{sha}/pair/{eval_sha}`` — the twin of the MCP ``get_pair_check`` tool.
+
+    The stored result of the pair (a scenario commit and an eval commit), or, from ``POST``, the result of checking the pair now.
+    ``checked`` is false when the pair has no result yet and ``message`` says how to get one.
+    """
+
+    model_config = ConfigDict(
+        extra='ignore',
+    )
+    checked: Annotated[bool, Field(title='Checked')]
+    eval_sha: Annotated[str, Field(title='Eval Sha')]
+    findings: PairFindings | None = None
+    message: Annotated[str | None, Field(title='Message')] = None
+    scenario_sha: Annotated[str, Field(title='Scenario Sha')]
+    workspace_id: Annotated[str, Field(title='Workspace Id')]
+
+
 class RescoreJobStatusResponse(BaseModel):
     """
     GET /threads/{id}/rescore/jobs/{job_id} poll body. ``result`` is present iff done;
@@ -1170,34 +1234,6 @@ class RescoreJobStatusResponse(BaseModel):
     job_id: Annotated[str, Field(title='Job Id')]
     result: RescoreResult | None = None
     status: Annotated[Literal['queued', 'running', 'done', 'failed'], Field(title='Status')]
-
-
-class ScenarioSetFetchResponse(BaseModel):
-    """
-    Response for ``GET /scenario-sets/{scenario_set_id}`` — KEY-FREE.
-
-    Serves scenario content only (no sink credentials live server-side). The
-    client gathers these and uploads to whichever observability sink it has
-    keys for. Only scenario folders with a complete input set are returned;
-    partially-generated folders are skipped (same posture as the CLI gather).
-
-    ``status`` is the generation job's status (``queued`` / ``running`` / ``done`` /
-    ``failed``) and ``error`` its error when it failed, so a client can tell a FAILED
-    set from an empty or still-running one: all three can serve ``scenarios: []``.
-    Both are null for a set this backend holds no job record for (an uploaded bundle,
-    a set generated elsewhere).
-    """
-
-    model_config = ConfigDict(
-        extra='ignore',
-    )
-    dataset_description: Annotated[str | None, Field(title='Dataset Description')] = ''
-    dataset_metadata: Annotated[dict[str, Any] | None, Field(title='Dataset Metadata')] = None
-    dataset_name: Annotated[str, Field(title='Dataset Name')]
-    error: Annotated[str | None, Field(title='Error')] = None
-    scenario_set_id: Annotated[str, Field(title='Scenario Set Id')]
-    scenarios: Annotated[list[ScenarioUploadEntry] | None, Field(title='Scenarios')] = None
-    status: Annotated[Literal['queued', 'running', 'done', 'failed'] | None, Field(title='Status')] = None
 
 
 class TurnWorld(BaseModel):

@@ -56,9 +56,9 @@ COMMAND_RUN_ID_ENV = command_run.ENV_VAR
 
 #: The pointer file the runner writes beside ``simulate.py``: the absolute ``--out`` of the last run.
 _LAST_RUN = '.last_run'
-#: The folder the generated harness lives in, under the workspace root.
+#: The folder the generated harness lives in, under the project folder root.
 _HARNESS_DIRNAME = 'plurai_sim'
-#: How many folders below the workspace root the ``plurai_sim`` folder itself may sit, counting it: ``a/b/c/plurai_sim``
+#: How many folders below the project folder root the ``plurai_sim`` folder itself may sit, counting it: ``a/b/c/plurai_sim``
 #: is found, ``a/b/c/d/plurai_sim`` is not. The search lists at most this many folders in total, shallowest first.
 _HARNESS_DEPTH = 4
 _VISIT_LIMIT = 5000
@@ -105,7 +105,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help=(
-            'the workspace to look for the latest run in (default: the current directory). It reads plurai_sim/ at the workspace root when it holds a run, '
+            'the project folder to look for the latest run in (default: the current directory). '
+            'It reads plurai_sim/ at the project folder when it holds a run, '
             'else the plurai_sim/ folder up to four folders below it (a/b/c/plurai_sim), skipping symlinks and dependency or cache folders; '
             'with several, the one whose .last_run was written last. With several agents, pass the agent folder. '
             'Only ids and counts are read from it'
@@ -254,9 +255,9 @@ def _pointer_stamp(folder: Path) -> int | None:
 
 
 def _harness_folders(workdir: Path) -> list[Path]:
-    """The ``plurai_sim/`` folders of the workspace ``workdir``, best first.
+    """The ``plurai_sim/`` folders of the project folder ``workdir``, best first.
 
-    The scan puts the harness beside the agent module (``src/app/plurai_sim``), and in the workspace root when the agent
+    The scan puts the harness beside the agent module (``src/app/plurai_sim``), and in the project folder root when the agent
     sits there. ``workdir/plurai_sim`` wins when its ``.last_run`` points at a run folder that exists; an empty one does
     not end the search. Otherwise the search goes below ``workdir`` one level at a time, ``_HARNESS_DEPTH`` levels down:
     a ``plurai_sim`` that is ``_HARNESS_DEPTH`` folders below ``workdir``, counting itself, is found, one further down

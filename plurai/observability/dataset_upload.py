@@ -3,9 +3,9 @@
 Dataset upload is a CLIENT concern, not a backend one: observability
 lives client-side, so this module owns the end-to-end flow:
 
-  1. FETCH    — pull the scenario set from the backend via the KEY-FREE
-                ``GET /scenario-sets/{id}`` endpoint (the server holds no sink
-                credentials).
+  1. FETCH    — pull the scenario commit from the backend via the KEY-FREE
+                ``GET /workspaces/{workspace_id}/scenarios/{sha}/scenario-set``
+                endpoint (the server holds no sink credentials).
   2. GATHER   — adapt the fetched payload into the
                 ``{folder_name, inputs, metadata}`` dicts the dispatcher expects
                 (consuming the fetched set, never local dirs).
@@ -21,7 +21,7 @@ lives client-side, so this module owns the end-to-end flow:
 Everything here is BEST-EFFORT for the upload itself: a sink/transport failure
 returns a failure :class:`UploadResult` rather than raising, so an upload run can
 report a problem without aborting. The FETCH step does surface a clear error
-(404 -> unknown set id) because the caller explicitly asked to upload a set.
+(404 -> unknown commit) because the caller explicitly asked to upload a set.
 """
 
 from __future__ import annotations
@@ -33,9 +33,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from plurai.artifact_address import commit_label
+
 if TYPE_CHECKING:
     from plurai.observability.sink_protocol import ObservabilitySink
-    from plurai.orchestrator import ScenarioSetFetchResponse
+    from plurai.orchestrator import CommitScenarioSetResponse
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +146,7 @@ class UploadResult:
         return f'[dataset-upload] no observability sink enabled / nothing to upload — skipped.{skipped_note}'
 
 
-def _in_scope(fetched: ScenarioSetFetchResponse, scenario_ids: Sequence[str] | None) -> list[Any]:
+def _in_scope(fetched: CommitScenarioSetResponse, scenario_ids: Sequence[str] | None) -> list[Any]:
     """The fetched entries a pass covers: all of them, or those whose ``folder_name`` is in ``scenario_ids``."""
     entries = fetched.scenarios or []
     if scenario_ids is None:
@@ -153,7 +155,7 @@ def _in_scope(fetched: ScenarioSetFetchResponse, scenario_ids: Sequence[str] | N
     return [entry for entry in entries if entry.folder_name in wanted]
 
 
-def gather_upload_scenarios(fetched: ScenarioSetFetchResponse, *, scenario_ids: Sequence[str] | None = None) -> list[dict[str, Any]]:
+def gather_upload_scenarios(fetched: CommitScenarioSetResponse, *, scenario_ids: Sequence[str] | None = None) -> list[dict[str, Any]]:
     """Adapt a fetched scenario set into the dispatcher's scenario-dict list.
 
     Consumes the FETCHED payload, never local dirs: the server already does the
@@ -235,7 +237,7 @@ def save_upload_metadata(out_dir: Path, metadata: dict[str, Any]) -> Path:
 
 
 async def upload_scenarios_from_fetch(
-    fetched: ScenarioSetFetchResponse,
+    fetched: CommitScenarioSetResponse,
     *,
     sink: ObservabilitySink,
     out_dir: Path,
@@ -277,7 +279,7 @@ async def upload_scenarios_from_fetch(
     selected = in_scope if scenario_ids is not None else None
     set_size = len(fetched.scenarios or []) if scenario_ids is not None else None
     if not scenarios:
-        logger.info('Dataset upload: no complete scenarios in set %s; nothing to upload.', fetched.scenario_set_id)
+        logger.info('Dataset upload: no complete scenarios in set %s; nothing to upload.', commit_label(fetched.workspace_id, fetched.sha))
         return UploadResult(ok=True, uploaded=False, skipped=skipped, selected=selected, set_size=set_size)
 
     # Load-before: the prior mapping carries each provider's handles
@@ -298,7 +300,7 @@ async def upload_scenarios_from_fetch(
             existing_metadata=existing_metadata,
         )
     except Exception as exc:  # noqa: BLE001 — upload is best-effort; never abort the run
-        logger.exception('Dataset upload failed for set %s.', fetched.scenario_set_id)
+        logger.exception('Dataset upload failed for set %s.', commit_label(fetched.workspace_id, fetched.sha))
         return UploadResult(ok=False, uploaded=False, error=f'{type(exc).__name__}: {exc}', skipped=skipped, selected=selected, set_size=set_size)
 
     if not result.ok:

@@ -33,8 +33,8 @@ logger = logging.getLogger(__name__)
 
 #: Where the Terms of Service and the Privacy Policy that govern an upload are published. Each is printed in the
 #: disclosure when set. An empty one prints nothing.
-TERMS_OF_SERVICE_URL = ''
-PRIVACY_POLICY_URL = ''
+TERMS_OF_SERVICE_URL = 'https://plurai.ai/terms-of-service'
+PRIVACY_POLICY_URL = 'https://plurai.ai/privacy-policy'
 #: The public page that says what Plurai receives and how it handles an upload. Every disclosure links it.
 DATA_HANDLING_URL = 'https://github.com/plurai-ai/plurai-simulation/blob/main/docs/data-and-privacy.md'
 

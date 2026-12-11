@@ -46,7 +46,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, ValidationError, model_serializer, model_validator
 
 from plurai import exit_codes
 from plurai.atomic_write import write_atomic
@@ -106,7 +106,9 @@ DERIVED_KEYS: Final = frozenset(
     }
 )
 #: Identity keys: they land in ``judged_against`` (or a history entry), never in ``judging``.
-_IDENTITY_KEYS: Final = frozenset({'eval_revision', 'gt_revision', 'gt_fingerprint', 'eval_set_id', 'scenario_set_id', 'scenario_name', 'run_upload_id'})
+_IDENTITY_KEYS: Final = frozenset(
+    {'eval_revision', 'gt_revision', 'gt_fingerprint', 'workspace_id', 'eval_sha', 'scenario_sha', 'scenario_name', 'run_upload_id'}
+)
 #: ``score_run``'s envelope: consumed by :func:`apply_rescore` itself, never stored as a judging fact.
 _RESCORE_ENVELOPE_KEYS: Final = frozenset({'cells', 'not_scored', 'not_scored_kinds', 'changed', 'baseline_cells', 'gate_authority', 'warnings'})
 _CELLS_KEY: Final = 'evaluation_results'
@@ -186,9 +188,14 @@ class JudgedAgainst(BaseModel):
 
     model_config = ConfigDict(extra='forbid')
 
-    eval_set_id: str | None = None
+    #: The workspace and the eval and scenario commits the run was judged on.
+    workspace_id: str | None = None
+    eval_sha: str | None = None
+    scenario_sha: str | None = None
     #: The backend's digest over the set's per-policy fingerprints (severity, tier, rubric).
     eval_revision: str | None = None
+    #: The set ids of a ``verdicts.json`` that names its sets by id. Read so such a file loads; never written.
+    eval_set_id: str | None = None
     scenario_set_id: str | None = None
     #: The ground-truth digest the judges graded against (the live run never knows ``gt_revision``).
     gt_fingerprint: str | None = None
@@ -196,6 +203,11 @@ class JudgedAgainst(BaseModel):
     gt_revision: int | None = None
     #: Evals a rescore did NOT re-judge and the backend did NOT carry (a keep-kind): judged at an earlier revision.
     kept_from_earlier_revision: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode='wrap')
+    def _omit_absent_set_ids(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave the set ids out of what is written unless the file being rewritten held them."""
+        return {key: value for key, value in handler(self).items() if value is not None or key not in {'eval_set_id', 'scenario_set_id'}}
 
 
 def _reason_ok(state: str, reason: str | None) -> bool:
@@ -612,7 +624,7 @@ def write_initial(
 ) -> dict[str, Any]:
     """Write the attempt's first ``verdicts.json``: from the ``/finalize`` payload ``per`` of a landed dialog,
     or from the ``error`` record of one that failed (``graded: false``, ``evals: {}``). Exactly one of the two.
-    ``identity`` carries ``eval_set_id`` / ``scenario_set_id`` as the run knew them."""
+    ``identity`` carries ``workspace_id`` / ``eval_sha`` / ``scenario_sha`` as the run knew them."""
     if (per is None) == (error is None):
         raise VerdictsError('write_initial takes exactly one of a finalize payload or an error record')
     if error is not None:
@@ -635,9 +647,10 @@ def write_initial(
         'graded': bool(evals),
         'status': status,
         'judged_against': {
-            'eval_set_id': identity.get('eval_set_id'),
+            'workspace_id': identity.get('workspace_id'),
+            'eval_sha': identity.get('eval_sha'),
+            'scenario_sha': identity.get('scenario_sha'),
             'eval_revision': revision,
-            'scenario_set_id': identity.get('scenario_set_id'),
             'gt_fingerprint': fingerprint,
             'gt_revision': None,
             'kept_from_earlier_revision': [],
@@ -776,7 +789,7 @@ def apply_rescore(item_dir: Path, result: Mapping[str, Any], *, history_len: int
         gt_revision=gt_revision,
         gt_fingerprint=_gt_fingerprint(result, cells) or judged['gt_fingerprint'],
         kept_from_earlier_revision=sorted(kept),
-        **{key: result[key] for key in ('eval_set_id', 'scenario_set_id') if isinstance(result.get(key), str)},
+        **{key: result[key] for key in ('workspace_id', 'eval_sha', 'scenario_sha') if isinstance(result.get(key), str)},
     )
     updated = {**doc, 'evals': new_evals, 'goal': copy.deepcopy(goal), 'judging': _judging_of(result), 'judged_against': judged}
     updated['status'] = _rejudged_status(updated)

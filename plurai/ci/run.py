@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from plurai import __version__, client_handshake, exit_codes, run_origin
+from plurai.artifact_address import commit_mock_url
 from plurai import _endpoints as endpoints
 from plurai._endpoints import Endpoint
 from plurai.ci import run_doc
@@ -39,12 +40,12 @@ from plurai.ci.backend import RESUME_SECONDS, Backend, BackendUnreachable, Token
 from plurai.ci.config import REGRESSION_PREFIX, Offline, Refusal, check_offline, today_utc
 from plurai.ci.interrupt import CHILD_GRACE_SECONDS, WORK_DEADLINE_SECONDS, Interrupted, SignalGuard, Signalled, stop_children
 from plurai.ci.mock_wait import wait_for_mock
-from plurai.ci.online import StopRun, Suite, check_credits, check_ids, check_smoke_names, stop_for
+from plurai.ci.online import StopRun, Suite, check_credits, check_smoke_names, check_suite, stop_for
 from plurai.ci.overrides import OverridePlan, apply_overrides, plan_overrides
 from plurai.ci.quarantine import quarantine_stop
 from plurai.ci.retry import cap_reason, merge_retry, retry_note, retry_stop, select_retries
 from plurai.ci.runner import PassPlan, agent_version, run_pass
-from plurai.ci.suite import BaseUnreadable, Diffed, SuiteNames, base_ids_at, diff_against, ids_map, suite_names
+from plurai.ci.suite import BaseUnreadable, Diffed, SuiteNames, base_commits_at, diff_against, suite_commits, suite_names
 from plurai.ci.verdict import verdict
 from plurai.orchestrator import thread_log
 from plurai.report import (
@@ -197,7 +198,7 @@ class _Run:
         if commit := head_commit(self.workdir):
             doc['commit'] = commit
         if with_ids and self.offline is not None:
-            doc.update(self.offline.ids.as_run_fields())
+            doc.update(self.offline.address.as_run_fields())
             doc['env_alias'] = self.offline.config.env
         if with_ids and self.suite is not None:
             doc['suite_scenarios'] = len(self.suite.scenario_names)
@@ -407,11 +408,12 @@ class _Run:
         if not self.args.base:
             return
         try:
-            base_ids = self.base_ids = base_ids_at(self.workdir, self.args.base, self.offline.config)
+            base_ids = self.base_ids = base_commits_at(self.workdir, self.args.base, self.offline.config)
         except BaseUnreadable as error:
             self.notes.append(f'the suite diff could not be computed ({error})')
             return
-        diff = render_ids_only(base_ids, ids_map(self.offline.ids), 'ids differ from base; the content diff needs a token', base_ref=self.args.base[:12])
+        head_ids = suite_commits(self.offline.address)
+        diff = render_ids_only(base_ids, head_ids, 'ids differ from base; the content diff needs a token', base_ref=self.args.base[:12])
         self.diff = diff
         self.write_diff_files(diff)
         if diff.moved:
@@ -423,25 +425,26 @@ class _Run:
         self.token_expires = expiry.expires
         if expiry.note:
             self.notes.append(expiry.note)
-        self.suite = check_ids(backend, self.offline.ids)
+        self.suite = check_suite(backend, self.offline.address)
+        self.notes.extend(self.suite.notes)
         self.credit_state = check_credits(backend)
         if self.credit_state is None:
             self.notes.append('the credit state was not checked: the backend exposes none, so a refusal at the first thread stops the run')
         check_smoke_names(self.suite, self.offline.config.smoke)
         for drifted in self.suite.drifted():
-            self.notes.append(f'the content of id {drifted} changed on the backend since it was published')
-        self.names = suite_names(backend, ids_map(self.offline.ids))
+            self.notes.append(f'the content of corpus {drifted} changed on the backend since it was published')
+        self.names = suite_names(backend, suite_commits(self.offline.address))
 
     def step_suite_diff(self, backend: Backend) -> None:
         assert self.offline is not None  # noqa: S101
         if not self.args.base:
             return
         try:
-            base_ids = self.base_ids = base_ids_at(self.workdir, self.args.base, self.offline.config)
+            base_ids = self.base_ids = base_commits_at(self.workdir, self.args.base, self.offline.config)
         except BaseUnreadable as error:
             self.notes.append(f'the suite diff could not be computed ({error})')
             return
-        head_ids = ids_map(self.offline.ids)
+        head_ids = suite_commits(self.offline.address)
         if base_ids == head_ids:
             return
         diffed: Diffed = diff_against(backend, head_ids, base_ids, base_ref=self.args.base[:12], include_content=self.content_included)
@@ -499,7 +502,8 @@ class _Run:
         assert self.suite is not None  # noqa: S101
         config, suite = self.offline.config, self.suite
         identity = self.identity(with_ids=True)
-        mock_url = f'{endpoint.url.rstrip("/")}/mock/{self.offline.ids.env}/'
+        address = self.offline.address
+        mock_url = commit_mock_url(endpoint.url, address.workspace_id, address.env_sha)
         version = agent_version(self.workdir)
         started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix='plurai-ci-') as scratch:
@@ -607,8 +611,7 @@ class _Run:
         self.state.pass_dirs.append(out)
         plan = PassPlan(
             self.offline.simulate,
-            self.offline.ids.scenarios,
-            self.offline.ids.evals,
+            self.offline.address.run_address(),
             scenarios,
             self.offline.config.trials,
             out,
@@ -681,7 +684,7 @@ def _execute(ctx: _Run, *, sleep: Callable[[float], None]) -> int:
             finally:
                 backend.resume_seconds = 0.0
             ctx.step_suite_diff(backend)
-            wait_for_mock(backend, ctx.offline.ids.env, sleep=sleep)
+            wait_for_mock(backend, ctx.offline.address.workspace_id, ctx.offline.address.env_sha, sleep=sleep)
             return _run_selected(ctx, endpoint)
         except StopRun as stop:
             raise ctx.end(stop.stopped) from stop

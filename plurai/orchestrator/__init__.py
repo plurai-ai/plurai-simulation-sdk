@@ -18,13 +18,12 @@ from typing import TYPE_CHECKING, Any
 _HOMES: dict[str, tuple[str, ...]] = {
     'plurai.orchestrator.models': (
         'AgentAction',
+        'CommitScenarioSetResponse',
         'CreateThreadRequest',
         'CreateThreadResponse',
-        'EvalSetPoliciesResponse',
         'FinalizeRequest',
         'FinalizeResponse',
         'GetThreadResponse',
-        'ScenarioSetFetchResponse',
         'ScenarioUploadEntry',
         'SerializedMessage',
         'UserTurnRequest',
@@ -32,6 +31,7 @@ _HOMES: dict[str, tuple[str, ...]] = {
         'FailResponse',
     ),
     'plurai.orchestrator.client': (
+        'CommitEvalPolicies',
         'OrchestratorClient',
         'UserTurn',
     ),
@@ -85,13 +85,12 @@ _MODULE_OF: dict[str, str] = {name: module for module, names in _HOMES.items() f
 if TYPE_CHECKING:
     from plurai.orchestrator.models import (
         AgentAction,
+        CommitScenarioSetResponse,
         CreateThreadRequest,
         CreateThreadResponse,
-        EvalSetPoliciesResponse,
         FinalizeRequest,
         FinalizeResponse,
         GetThreadResponse,
-        ScenarioSetFetchResponse,
         ScenarioUploadEntry,
         SerializedMessage,
         UserTurnRequest,
@@ -99,6 +98,7 @@ if TYPE_CHECKING:
         FailResponse as FailResponse,
     )
     from plurai.orchestrator.client import (
+        CommitEvalPolicies,
         OrchestratorClient,
         UserTurn,
     )
@@ -185,9 +185,10 @@ __all__ = [
     'GIVE_UP_CAUSE_AGENT_REPEATED',
     'GIVE_UP_CAUSE_REPLY_NOT_VISIBLE',
     'AgentTurnTimeout',
+    'CommitEvalPolicies',
+    'CommitScenarioSetResponse',
     'CreateThreadRequest',
     'CreateThreadResponse',
-    'EvalSetPoliciesResponse',
     'FinalizeJobFailed',
     'FinalizeResultExpired',
     'FinalizeRequest',
@@ -206,7 +207,6 @@ __all__ = [
     'OrchestratorClient',
     'RedriveProvenance',
     'RedriveTrigger',
-    'ScenarioSetFetchResponse',
     'ScenarioTimeout',
     'ScenarioUploadEntry',
     'SerializedMessage',

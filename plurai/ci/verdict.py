@@ -6,16 +6,16 @@ reports is a run with no ``PLURAI_CI_OUT_DIR``: it has nowhere to write them and
 =====  ==================================================================================  ==================
 Order  Stop                                                                                Exit
 =====  ==================================================================================  ==================
-1      a bad flag value, ``ci.yaml``, an id file, the env alias, an ``agent.env`` name,    65 (refused)
-       the SDK pin
+1      a bad flag value, ``ci.yaml``, the workspace manifest or the corpus id file, the    65 (refused)
+       env alias, an ``agent.env`` name, the SDK pin
 2      no ``PLURAI_TOKEN``, or an empty name declared in ``agent.env``                     20 (no secrets)
 3      a backend address or token the resolver refuses                                     65 (refused)
-4      a committed id missing, unpublished or outside the lineage, a policy tier the SDK   20 (suite)
-       does not know, an eval set with no policies, a scenario set with no scenarios
+4      a committed commit the backend does not hold, a corpus missing or unpublished,      20 (suite)
+       a scenario and eval commit pair check the backend refuses or leaves with no
+       result, a policy tier the SDK does not know, an eval set with no policies, a scenario set with no scenarios
 4      the org has no credit                                                               20 (credits)
 4      a ``smoke`` name the scenario set does not have                                     65 (refused)
-4      the mock answers 410, an edit session holds the env, or the mock does not answer    20 (suite, infra)
-       in time
+4      the mock answers 410, 409 or 502, or does not answer in time                         20 (suite, infra)
 5      too many quarantined scenarios, or nothing selected to run                          20 (suite)
 6      the runner leaves no summary                                                        20 (infra), or 10
 6      a retry above the cap, or a retry pass without a summary, when nothing gating       20 (infra)

@@ -7,7 +7,7 @@ off that one base:
 
   ``<base>``               → orchestration REST (catch-all: /threads, /user-turn, /finalize)
   ``<base>/mcp``           → diagnostic MCP transport
-  ``<base>/mock/<env_id>/``→ deployed mock proxy   (server-ADVERTISED as a relative path — resolved client-side here)
+  ``<base>/mock/<workspace_id>/<env_sha>/``→ deployed mock proxy   (server-ADVERTISED as a relative path — resolved client-side here)
   ``<base>/documents/*``   → binary document store (self-describing ``<scheme>:///documents/...`` references — resolved client-side here)
   ``<base>/storage/*``     → object storage (ingest)
   ``<base>/telemetry``     → telemetry forwarder (plugin-side consumer)
@@ -218,7 +218,7 @@ def bearer_for_origin(base: str, token: str | None, target: str) -> str | None:
 
     A loopback origin is no exception, for a remote backend or a local one: any process on the machine can listen on
     a loopback port, so a token goes to a loopback url only when that is the backend's own origin. Hosted mocks live
-    under the backend origin (``<base>/mock/<env_id>/``), so this rule covers them. A mock the SDK starts on a local
+    under the backend origin (``<base>/mock/<workspace_id>/<env_sha>/``), so this rule covers them. A mock the SDK starts on a local
     port (``mock_mode='local'``) needs no token and gets none. An unparseable target gets nothing.
     """
     if not token:

@@ -5,8 +5,8 @@ and drives the SDK-free Plurai backend orchestration server for the LLM user-tur
 policy eval, then writes the per-scenario artifacts the diagnose flow reads. Everything
 runs CLIENT-side, so the orchestration server may be local or remote.
 
-Scenarios and eval-sets are referenced **by ID**; the orchestration server resolves them
-from its shared backend storage (what the backend's scenario and eval generation wrote).
+Scenarios and eval sets are referenced **by commit** (the workspace plus the commit sha); the
+orchestration server resolves them from its artifact history (what the backend's scenario and eval generation committed).
 The client supplies only the agent (``simulate.py``) — it needs no local copy of the scenarios.
 
 Per scenario ``<out>/<scenario_id>/``:
@@ -36,11 +36,10 @@ The backend and its token come from ``plurai login`` (or ``PLURAI_URL`` / ``PLUR
 Usage::
 
     plurai-run-simulation \\
-        --scenario-set-id <uuid> --scenario-id scn_01 --scenario-id scn_02 \\
+        --workspace-id <workspace> --scenario-sha <sha> --eval-sha <sha> --env-sha <sha> \\
+        --scenario-id scn_01 --scenario-id scn_02 \\
         --agent-module-path ./plurai_sim/simulate.py \\
-        --out ./runs \\
-        --mock-service-url <backend url>/mock/<env_id>/ \\
-        --eval-set-id <uuid>
+        --out ./runs
 """
 
 from __future__ import annotations
@@ -111,6 +110,7 @@ from plurai._protocol import (
     restart_shaped_calls,
 )
 from plurai.agent_io import DEFAULT_AGENT_IO, AgentIOConfigError, declared_agent_io
+from plurai.artifact_address import ADDRESS_KEYS, AddressError, RunAddress, address_of, resolve_run_address
 from plurai.egress import (
     ProbeMode,
     enforcement_layer,
@@ -235,8 +235,8 @@ from plurai.orchestrator._retry import (
     is_transient_for_idempotent,
     job_refused_for_credit,
 )
-from plurai.orchestrator.client import build_default_client, eval_set_policy_names, submit_carrying_overrules, take_gate_authority
-from plurai.orchestrator.models import EvalSetPoliciesResponse, FinalizeResponse
+from plurai.orchestrator.client import CommitEvalPolicies, build_default_client, submit_carrying_overrules, take_gate_authority
+from plurai.orchestrator.models import FinalizeResponse
 
 # The ONE reader of the child's finalize-error marker. A second derivation here is how two
 # consumers come to disagree about whether a snapshot materialized.
@@ -344,7 +344,7 @@ def _write_json(path: Path, payload: Any) -> None:
     tmp.replace(path)  # atomic in-place swap
 
 
-#: The two statuses ``GET /eval-sets/{id}/policies`` documents, and the only two the
+#: The two statuses the eval commit's policies route documents (400 for a refused address, 404 for an unknown commit), and the only two the
 #: pre-flight treats as fatal. See :func:`_preflight_eval_set` for the full posture.
 _EVAL_SET_FATAL_STATUSES = frozenset({400, 404})
 
@@ -2697,7 +2697,7 @@ async def _preflight_solvability(cfg: RunConfig, settings: Settings) -> dict[str
     """Read each scenario's solvability stamp from the backend, AT RUN START.
 
     The stamp rides ``scenario.yaml``'s ``scenario:`` block and reaches a client only through
-    ``GET /scenario-sets/{id}``, which flattens that block into each entry's metadata. Fetching
+    the scenario commit's read, which flattens that block into each entry's metadata. Fetching
     it HERE — rather than trusting a list resolved earlier, or a local copy the plugin
     materialised before adoption — is what makes a stamp written by a post-qualification
     adoption travel to the run that ships numbers.
@@ -2725,7 +2725,7 @@ async def _preflight_solvability(cfg: RunConfig, settings: Settings) -> dict[str
     try:
         client = build_default_client(settings)
         try:
-            fetched = await client.fetch_scenario_set(cfg.scenario_set_id)
+            fetched = await client.fetch_commit_scenario_set(cfg.address.workspace_id, cfg.address.scenario_sha)
         finally:
             await client.aclose()
         # The stamp READ is inside the same guard as the fetch: a census documented as
@@ -2777,7 +2777,7 @@ async def _preflight_solvability(cfg: RunConfig, settings: Settings) -> dict[str
                 'To examine them, run the solvability check on this scenario set (`solvability_check_start`, the qualification '
                 'step of /simulation-generate-suite).'
                 if census.get('untested')
-                else 'The scenario set does not carry them: check --scenario-set-id and --scenario-id.'
+                else 'The scenario set does not carry them: check --scenario-sha and --scenario-id.'
             ),
             file=sys.stderr,
         )
@@ -2865,7 +2865,7 @@ def _publish_eval_set_record(record: dict[str, Any], warning: str | None) -> Non
         print(f'[eval-set] WARNING: {warning}', file=sys.stderr)
 
 
-def _record_eval_set_state(eval_set_id: str, answer: EvalSetPoliciesResponse) -> None:
+def _record_eval_set_state(cfg: RunConfig, answer: CommitEvalPolicies) -> None:
     """Record WHICH BYTES answered the pre-flight, and warn when they were a mid-edit draft.
 
     THREE STATES, and the fourth is ``None``. ``draft`` warns. ``promoted`` is silent; ``unknown``
@@ -2883,31 +2883,32 @@ def _record_eval_set_state(eval_set_id: str, answer: EvalSetPoliciesResponse) ->
     the deployed fleet, and the one state that prints nothing at all.
     """
     state, session = answer.state, answer.edit_session_id
+    label = cfg.address.eval_label
     warning = None
     if state == _EVAL_SET_DRAFT:
         warning = (
-            f'eval set {eval_set_id} is a DRAFT: edit session {session or "(unnamed)"} is OPEN on it, so this run is '
+            f'eval set {label} is a DRAFT: edit session {session or "(unnamed)"} is OPEN on it, so this run is '
             f"scored by that session's in-progress policies_config.yaml — bytes end_edit_session may still refuse. "
             f"The verdicts are real; they are just not the committed set's. Re-run after the session commits before "
             f"citing them as the suite's result."
         )
     elif state is not None and state not in _EVAL_SET_STATES:
         warning = (
-            f'eval set {eval_set_id} reports state {state!r}, which this client does not know '
+            f'eval set {label} reports state {state!r}, which this client does not know '
             f'(it knows {sorted(_EVAL_SET_STATES)}). It is NOT being read as "promoted" — upgrade the runner, or '
             f"check the backend, before treating these verdicts as the committed set's."
         )
     elif state == _EVAL_SET_UNKNOWN:
         print(
-            f'[eval-set] NOTE: eval set {eval_set_id} reports state "{_EVAL_SET_UNKNOWN}" — this backend has no '
+            f'[eval-set] NOTE: eval set {label} reports state "{_EVAL_SET_UNKNOWN}" — this backend has no '
             f"edit-session store wired, so it cannot tell a committed set from an open session's draft. Not a "
             f'warning about this run; a statement that the draft axis is dark on this backend.',
             file=sys.stderr,
         )
-    _publish_eval_set_record({'eval_set_id': eval_set_id, 'state': state, 'edit_session_id': session}, warning)
+    _publish_eval_set_record({'eval_sha': cfg.address.eval_sha, 'state': state, 'edit_session_id': session}, warning)
 
 
-def _record_eval_set_unverified(eval_set_id: str, why: str) -> None:
+def _record_eval_set_unverified(cfg: RunConfig, why: str) -> None:
     """The pre-flight ASKED and could not be answered — a fourth record, not an empty one.
 
     `{}` is written when no eval set was attached at all ("nobody asked"). A fetch that 404'd into
@@ -2917,17 +2918,17 @@ def _record_eval_set_unverified(eval_set_id: str, why: str) -> None:
     from a backend that simply predates the field.
     """
     _publish_eval_set_record(
-        {'eval_set_id': eval_set_id, 'state': None, 'edit_session_id': None, 'unverified': why},
-        f'the eval set {eval_set_id} could not be verified ({why}), so whether this run was scored by the committed '
+        {'eval_sha': cfg.address.eval_sha, 'state': None, 'edit_session_id': None, 'unverified': why},
+        f'the eval set {cfg.address.eval_label} could not be verified ({why}), so whether this run was scored by the committed '
         'set or by an open edit session\'s draft is UNKNOWN — not "promoted".',
     )
 
 
 async def _preflight_eval_set(cfg: RunConfig, settings: Settings) -> str | None:
-    """Refuse a run whose ``--eval-set-id`` the backend has already rejected.
+    """Refuse a run whose eval commit the backend has already rejected.
 
-    A no-op without ``--eval-set-id``. Otherwise one cheap authenticated read of
-    ``GET /eval-sets/{id}/policies``, returning the operator-facing error string (shaped
+    A no-op without an eval commit. Otherwise one cheap authenticated read of
+    ``GET /workspaces/{workspace_id}/evals/{sha}/policies.yaml``, returning the operator-facing error string (shaped
     like :func:`_preflight_backend`'s) when the run must not start, else ``None``.
 
     Posture, deliberately asymmetric:
@@ -2954,10 +2955,11 @@ async def _preflight_eval_set(cfg: RunConfig, settings: Settings) -> str | None:
     Accepted caveat: a backend so old it lacks the route also answers 404 and is refused
     here. Deliberate — it matches the repo's existing "version skew fails loudly at the
     resolve seams" posture (``client._resolve_server_paths``), and such a backend cannot
-    serve this run anyway. A server that OMITS the ``policies`` field is refused by the
-    empty-list rule for the same reason: the client logs that contract violation and
-    degrades to ``[]``, and a run that cannot establish it has policies must not be allowed
-    to report that it graded any.
+    serve this run anyway. A commit whose policies file is an empty mapping is refused by the
+    empty-list rule for the same reason: the file names no policy, and a run that cannot
+    establish it has policies must not be allowed to report that it graded any. A file that
+    is not a mapping of policy names is not an empty set: the client raises, and the gate
+    warns and proceeds as for any read it cannot verify.
 
     A **DRAFT** eval set is the one thing here that WARNS and never refuses. The
     same fetch also answers WHICH BYTES it answered from (``state``), and ``draft`` means
@@ -2972,7 +2974,7 @@ async def _preflight_eval_set(cfg: RunConfig, settings: Settings) -> str | None:
     # that attaches no eval set (or whose fetch never answers) must publish an EMPTY record
     # rather than whatever the last one left there. `{}` is the honest "nobody asked".
     _LAST_EVAL_SET_RECORD.clear()
-    if not cfg.eval_set_id:
+    if not cfg.is_scored:
         return None
     client = None
     # ``None`` until the endpoint actually answers — the warn-and-proceed paths below must
@@ -2982,34 +2984,35 @@ async def _preflight_eval_set(cfg: RunConfig, settings: Settings) -> str | None:
     edit_session_id: str | None = None
     try:
         client = build_default_client(settings)
-        answer = await client.fetch_eval_set(cfg.eval_set_id)
-        policies = eval_set_policy_names(answer, cfg.eval_set_id)
+        answer = await client.fetch_commit_eval_set(cfg.address.workspace_id, cfg.address.require_eval_sha())
+        policies = answer.policies
         state, edit_session_id = answer.state, answer.edit_session_id
-        _record_eval_set_state(cfg.eval_set_id, answer)
+        _record_eval_set_state(cfg, answer)
     except CreditRefused as exc:
         why = _failure_text(exc)
-        print(f'[eval-set] WARNING: could not verify eval set {cfg.eval_set_id} ({why}); proceeding.', file=sys.stderr)
-        _record_eval_set_unverified(cfg.eval_set_id, why)
+        print(f'[eval-set] WARNING: could not verify eval set {cfg.address.eval_label} ({why}); proceeding.', file=sys.stderr)
+        _record_eval_set_unverified(cfg, why)
         return None
     except httpx.HTTPStatusError as exc:
         _reraise_outage(exc)  # the read waited out the transient budget; the caller stops the run as unavailable
         status = exc.response.status_code
         if status not in _EVAL_SET_FATAL_STATUSES:
             why = f'HTTP {status}'
-            print(f'[eval-set] WARNING: could not verify eval set {cfg.eval_set_id} ({why}); proceeding.', file=sys.stderr)
-            _record_eval_set_unverified(cfg.eval_set_id, why)
+            print(f'[eval-set] WARNING: could not verify eval set {cfg.address.eval_label} ({why}); proceeding.', file=sys.stderr)
+            _record_eval_set_unverified(cfg, why)
             return None
         detail = _server_detail(exc.response)
         return (
-            f'eval set {cfg.eval_set_id} was rejected by the backend (HTTP {status}) — every scenario would '
+            f'eval set {cfg.address.eval_label} was rejected by the backend (HTTP {status}) — every scenario would '
             f'fail identically on POST /threads, so nothing is run.'
             + (f'\n       server said: {detail}' if detail else '')
-            + '\n       Fix the eval set (regenerate it, or repair its policies_config) and retry, or drop --eval-set-id to run unscored.'
+            + '\n       Fix the eval set (regenerate it, or repair its policies_config) and retry,'
+            '\n       or drop --eval-sha to run unscored.'
         )
     except Exception as exc:  # noqa: BLE001 — a blip must never refuse a run the box could serve
         _reraise_outage(exc)  # no answer across the transient budget; the caller stops the run as unavailable
-        print(f'[eval-set] WARNING: could not verify eval set {cfg.eval_set_id} ({type(exc).__name__}: {exc}); proceeding.', file=sys.stderr)
-        _record_eval_set_unverified(cfg.eval_set_id, f'{type(exc).__name__}: {exc}')
+        print(f'[eval-set] WARNING: could not verify eval set {cfg.address.eval_label} ({type(exc).__name__}: {exc}); proceeding.', file=sys.stderr)
+        _record_eval_set_unverified(cfg, f'{type(exc).__name__}: {exc}')
     finally:
         # The close is bookkeeping and must never mask the verdict above — nor invent a
         # failure of its own. This helper's whole job is to RETURN an answer about the
@@ -3027,10 +3030,10 @@ async def _preflight_eval_set(cfg: RunConfig, settings: Settings) -> str | None:
             f'\n       An edit session ({edit_session_id or "id unreported"}) is OPEN on this set, so the zero comes '
             'from its mid-edit draft — commit or close the session rather than regenerating the set.'
             if state == _EVAL_SET_DRAFT
-            else '\n       Regenerate the eval set (or repair its policies_config) and retry, or drop --eval-set-id to run unscored on purpose.'
+            else '\n       Regenerate the eval set (or repair its policies_config) and retry,\n       or drop --eval-sha to run unscored on purpose.'
         )
         return (
-            f'eval set {cfg.eval_set_id} resolves to ZERO policies — nothing would be graded, yet every scenario '
+            f'eval set {cfg.address.eval_label} resolves to ZERO policies — nothing would be graded, yet every scenario '
             f'would finalize with pass_rate 0.000 and the run would report N/N succeeded, so nothing is run.' + remedy
         )
     return None
@@ -3403,7 +3406,7 @@ def _eval_revisions(pairs: Iterable[tuple[str, ThreadResult | None]]) -> dict[st
 
     The backend rides ``eval_revision`` on ``policy_evaluation_results`` (the content digest over the
     set's per-policy fingerprints). It is what lets a saved run say WHICH judges graded
-    it: an in-place rubric edit keeps ``eval_set_id`` and moves this. Rows an older backend
+    it: an edit of the rubrics moves this. Rows an older backend
     scored carry none and are omitted, never defaulted.
 
     The revision is the AUTHORITATIVE attempt's — attempt 1 everywhere except the superseded
@@ -3415,6 +3418,11 @@ def _eval_revisions(pairs: Iterable[tuple[str, ThreadResult | None]]) -> dict[st
         if revision is not None:
             out[scenario_id] = revision
     return out
+
+
+def _finalize_address(finalize: Any) -> dict[str, str]:  # noqa: ANN401 - a FinalizeResponse, or a stand-in carrying the same fields
+    """The workspace and commit fields a finalize result reports, under their wire names; only the ones it holds."""
+    return address_of({key: getattr(finalize, key, None) for key in ADDRESS_KEYS})
 
 
 def _eval_revision_of(result: ThreadResult | None) -> str | None:
@@ -4203,7 +4211,7 @@ class _RunVerdict:
     #: ran was. See :func:`_resolve_run_verdict`.
     scored: bool
     scored_this_invocation: bool
-    #: Whether an ``--eval-set-id`` was attached at all. NOT a grading claim — it is the CLI
+    #: Whether an eval commit was attached at all. NOT a grading claim — it is the CLI
     #: fact ``scored`` is easily mistaken for, kept apart so the banner can tell "you asked
     #: for no grading" from "you asked for grading and none landed".
     eval_set_attached: bool
@@ -4525,7 +4533,7 @@ def _resolve_run_verdict(
 
     ``graded`` is the EVIDENCE — the ids this invocation watched produce a policy verdict
     (:func:`_scenario_was_graded`). Every grading claim in the verdict is derived from it and
-    from the prior attempt's own recorded ids; none is derived from ``--eval-set-id``, which
+    from the prior attempt's own recorded ids; none is derived from ``--eval-sha``, which
     is a statement about a command line and not about anything that was measured.
     """
     ran = dict(scenarios)
@@ -4809,7 +4817,7 @@ def _write_run_summary(
     * ``scored`` — EVERY row in ``scenarios`` is in ``graded_scenarios``. A scenario that was
       never graded still "succeeds" (it ran to completion), so succeeded/failed alone read
       exactly like a fully graded run while every score in the artifacts is a 0.0 meaning
-      "not measured". This is a DERIVED claim about evidence, never ``bool(eval_set_id)``:
+      "not measured". This is a DERIVED claim about evidence, never ``bool(eval_sha)``:
       that would state a command-line argument no part of the run checks, and an empty eval
       set, a suite of errored judges, or a ``status: 'failed'`` finalize each falsify it
       while the file still says ``true``.
@@ -4842,7 +4850,7 @@ def _write_run_summary(
     pin-recording / ``_resolve_dataset_url`` best-effort writes elsewhere in this tree).
 
     SIDE EFFECT, on the same best-effort terms: a run that RAN ROWS also republishes the
-    workspace's ``.last_run`` pointer (:func:`_publish_run_pointer`) — an absolute path to this
+    project folder's ``.last_run`` pointer (:func:`_publish_run_pointer`) — an absolute path to this
     ``out``, written beside the ``--agent-module-path`` the caller named, never under ``out``
     itself. The rule is *iff this invocation ran rows*, read off ``verdict.ran``: a run with
     failing rows MOVES it (that is the run a repair flow wants) and a guard exit that
@@ -4933,6 +4941,12 @@ def _write_run_summary(
                 'scored': verdict.scored,
                 'scored_this_invocation': verdict.scored_this_invocation,
                 'eval_set_attached': verdict.eval_set_attached,
+                # The workspace and the commit of each artifact this invocation was opened on: exactly the flags
+                # (``--workspace-id``, ``--scenario-sha``, ``--eval-sha``, ``--env-sha``) that re-run the same commits.
+                'address': cfg.address.present(),
+                # WHICH mock the rows were measured on: the rung that pinned it, the posture, and the env commit the run left
+                # unclaimed because it ran on another mock. A partial re-run merges only into rows measured on the same one.
+                'mock_pin': cfg.mock_pin.to_record(),
                 # The evidence behind the two flags above, per row — so a partly-graded run is
                 # readable as such instead of collapsing to a bare `scored: false`, and so a
                 # later retry can carry these rows forward without re-asserting anything.
@@ -4981,10 +4995,9 @@ def _write_run_summary(
                 # row an older backend scored is absent (unknown), never `[]`.
                 'scenario_high_severity': verdict.scenario_high_severity,
                 # WHICH eval set revision graded this run (the backend finalize's ``eval_revision``:
-                # the content digest over the set's per-policy fingerprints). ``eval_set_id`` is
-                # minted once and survives every in-place edit; this moves with the rubrics, so a
-                # lane pin can tell "scored under the current judges" from "scored under the ones
-                # an edit session since replaced". Null when no row carries one (an older backend)
+                # the content digest over the set's per-policy fingerprints). It moves with the
+                # rubrics, so a reader can tell "scored under the current judges" from "scored under
+                # the ones an edit since replaced". Null when no row carries one (an older backend)
                 # or rows disagree; the per-row map beside it says which.
                 'eval_revision': verdict.eval_revision,
                 'eval_revisions': verdict.eval_revisions,
@@ -5153,7 +5166,7 @@ def _write_run_summary(
             _warn_reduced_restores(cell_blocks)
     except Exception:  # noqa: BLE001 — a report about the run must never BE the run's failure
         logger.warning('could not write %s to %s', RUN_SUMMARY_FILENAME, out, exc_info=True)
-    # The workspace's pointer AT this run, written beside the verdict and gated on the one
+    # The project folder's pointer AT this run, written beside the verdict and gated on the one
     # already-typed fact that means "rows ran here". ``verdict.ran`` and NOT
     # ``exit_code``: exit 1 is both "ran, some rows failed" — precisely the run the repair
     # flow exists to read — and "refused before anything ran", while ``ran`` is ``[]`` for
@@ -5347,6 +5360,48 @@ def _occupied_out_refusal(cfg: RunConfig) -> str | None:
     )
 
 
+def _prior_address_refusal(cfg: RunConfig) -> str | None:
+    """REFUSE a ``--scenario-id`` run that would merge into a prior summary opened on another address.
+
+    A merged summary describes one population. Rows measured on other commits beside rows measured on these, would
+    read as one run of one suite. A prior summary with no ``address`` names its artifacts by id, which differs from a
+    commit run in the same way. Only a partial run merges, so only it is asked; a prior summary that cannot be read is left to the merge, which says so.
+    """
+    if not cfg.is_partial:
+        return None
+    prior_path = cfg.out / RUN_SUMMARY_FILENAME
+    try:
+        prior = json.loads(prior_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(prior, dict):
+        return None
+    recorded = prior.get('address')
+    before = address_of(recorded) if isinstance(recorded, dict) else {}
+    now = cfg.address.present()
+    mock_before, mock_now = _recorded_mock_identity(prior), cfg.mock_pin.identity
+    if before == now and mock_before == mock_now:
+        return None
+
+    def spelled(address: dict[str, str], mock: tuple[str, str | None]) -> str:
+        names = ', '.join(f'{key}={value}' for key, value in address.items()) or 'no workspace or commits (a summary that names its artifacts by id)'
+        return names if mock == MockPin().identity else f'{names} on {_spelled_mock(mock)}'
+
+    named = ' '.join(RunAddress(**before).flags()) if 'workspace_id' in before and 'scenario_sha' in before else 'its commits'
+    differs = 'commits' if before != now else 'mocks'
+    return (
+        f'{cfg.out} holds a run opened on {spelled(before, mock_before)}, and this run is opened on {spelled(now, mock_now)}; merging them would '
+        f'report rows of different {differs} as one run. Run the whole set in full (a fresh --out, or --replace), or name the same '
+        f'workspace and commits as that run ({named}) and the same mock (mock url and mock mode).'
+    )
+
+
+def _spelled_mock(identity: tuple[str, str | None]) -> str:
+    """A mock identity (:attr:`MockPin.identity`) as a message names it."""
+    mode, url = identity
+    return f'mock mode {mode}' if url is None else f'the mock at {url} (mock mode {mode})'
+
+
 def _invariant_exit(cfg: RunConfig | None) -> int | None:
     """After a rung that later rungs depend on: the funnel's refusal code when a HARD finding was reported,
     else ``None`` (advisory findings accumulate until the funnel). ``cfg`` is ``None`` before the run owns
@@ -5467,8 +5522,7 @@ def _run_context(
         # WHICH SDK wrote this file, from the LOADED module. Not ``__version__``:
         # that is dist metadata, which a stale editable install leaves out of date.
         'sdk_identity': recorded_sdk_identity(),
-        'scenario_set_id': cfg.scenario_set_id,
-        'eval_set_id': cfg.eval_set_id,
+        **cfg.address.present(),
         'run_name': run_name,
         'dataset_name': dataset_name,
         'mock_service_url': cfg.mock_service_url,
@@ -5512,7 +5566,7 @@ def _scenario_run_facts(cfg: RunConfig, *, run_name: str | None, scenario_id: st
         **({'run_id': run_name} if run_name else {}),
         'scenario_id': scenario_id,
         'scenario_folder': scenario_id,
-        'scenario_set_id': cfg.scenario_set_id,
+        **cfg.address.present(),
         'sdk_version': sdk_identity()['version'],
     }
 
@@ -5648,6 +5702,9 @@ def _write_success_artifacts(
                 # The eval set revision that graded THIS row (see ``_eval_revisions``); absent on
                 # an older backend, never defaulted.
                 **({'eval_revision': revision} if (revision := _eval_revision_of(result)) else {}),
+                # The workspace and commits the BACKEND opened this row's thread on, as its finalize result reports them. The
+                # backend's own record of what graded the row, so a run upload reads its provenance here.
+                **_finalize_address(result.finalize),
                 # Present ONLY when the HARNESS ended the dialog (the turn cap running out
                 # mid-conversation, or every turn emptied by the parent) rather than the user
                 # simulator's own should_terminate. A transcript that stops otherwise reads as a scenario that
@@ -8428,9 +8485,8 @@ async def _drive_one_scenario(
                             async with _SetupSlot(_SETUP_GATE.get()) as setup:
                                 result = await asyncio.wait_for(
                                     orch.run(
-                                        scenario_set_id=cfg.scenario_set_id,
+                                        address=cfg.address,
                                         scenario_id=scenario_id,
-                                        eval_set_id=cfg.eval_set_id,
                                         agent_name=scenario_id,
                                         agent_version=cfg.agent_version,
                                         max_turns=attempt_max_turns,
@@ -8830,7 +8886,7 @@ async def _drive_one_scenario(
     # ``[ok]`` means the scenario RAN. When nothing about it was graded the pass_rate and
     # aggregate_score on this very line are 0.0 defaults over zero landed policies, not
     # verdicts, so the tag says so rather than leaving a clean-looking 0.000 to be read as a
-    # score. Keyed on the finalize the line is about, not on ``--eval-set-id``: a scenario
+    # score. Keyed on the finalize the line is about, not on ``--eval-sha``: a scenario
     # whose judges all errored prints the same 0.000 as one that was never graded at all.
     # See _print_summary for the run-level counterpart.
     tag = '[ok]  ' if _scenario_was_graded(result) and cfg.is_scored else '[ok/unscored]'
@@ -8911,7 +8967,7 @@ async def _upload_datasets(cfg: RunConfig, settings: Settings, sink: Observabili
     """
     try:
         async with _build_orchestrator(cfg, settings, sink) as orch:
-            result = await orch.upload_datasets(scenario_set_id=cfg.scenario_set_id, out_dir=cfg.out, scenario_ids=scenario_ids)
+            result = await orch.upload_datasets(address=cfg.address, out_dir=cfg.out, scenario_ids=scenario_ids)
     except Exception as exc:  # noqa: BLE001 — a fetch error must not crash the runner before the scenarios even start
         print(f'[dataset-upload] FAILED: {type(exc).__name__}: {exc}', file=sys.stderr)
         return None
@@ -9121,6 +9177,42 @@ class _WorldSlots:
 
 
 @dataclass(frozen=True, slots=True)
+class MockPin:
+    """WHICH mock a run talks to, as the run's record states it: the rung that pinned its url, the posture, and the env commit it left unclaimed.
+
+    A run claims the env commit its address names only while it runs on the mock of that commit. A flag, an environment variable or
+    a posture other than ``connect`` puts the run on another mock; the claim is then dropped from the address (so ``POST /threads``
+    and every artifact name no env commit) and ``dropped_env_sha`` keeps what the address named.
+    """
+
+    #: The rung that pinned the mock url (:func:`_mock_url_pin_source`); ``None`` when nothing pinned one.
+    source: str | None = None
+    mock_mode: str = 'connect'
+    #: The url of a mock pinned by a flag, an environment variable or a sidecar. ``None`` for the mock of the address's own env commit,
+    #: which the address already names.
+    url: str | None = None
+    dropped_env_sha: str | None = None
+
+    def to_record(self) -> dict[str, Any]:
+        """The ``mock_pin`` block of ``run_summary.json``."""
+        return {'source': self.source, 'mock_mode': self.mock_mode, 'url': self.url, 'dropped_env_sha': self.dropped_env_sha}
+
+    @property
+    def identity(self) -> tuple[str, str | None]:
+        """What two runs must share to have measured the same mock: the posture and the pinned url (without its trailing slash), whichever rung pinned it."""
+        return self.mock_mode, self.url.rstrip('/') if self.url is not None else None
+
+
+def _recorded_mock_identity(prior: dict[str, Any]) -> tuple[str, str | None]:
+    """:attr:`MockPin.identity` of the ``mock_pin`` block of a recorded summary; a summary with none ran on the mock of its address."""
+    recorded = prior.get('mock_pin')
+    if not isinstance(recorded, dict):
+        return MockPin().identity
+    mode, url = recorded.get('mock_mode'), recorded.get('url')
+    return MockPin(mock_mode=mode if isinstance(mode, str) else MockPin().mock_mode, url=url if isinstance(url, str) else None).identity
+
+
+@dataclass(frozen=True, slots=True)
 class RunConfig:
     """A run's TYPED inputs: the CLI invocation's, or a caller's that builds one directly (``plurai ci run``). The raw
     ``argparse.Namespace`` never leaves ``main()``.
@@ -9131,12 +9223,12 @@ class RunConfig:
     ``AttributeError``. Frozen: everything downstream only reads.
     """
 
-    scenario_set_id: str
+    #: The workspace and the commit of each artifact kind the run uses (:mod:`plurai.artifact_address`).
+    address: RunAddress
     scenario_ids: list[str]
     agent_module_path: Path
     out: Path
     mock_service_url: str | None
-    eval_set_id: str | None
     # ONE cap for every scenario in the run. ``None`` until :func:`_resolve_max_turns` resolves it
     # after the set fetch (the ``--max-turns`` flag, else derived from the run's own scenario
     # floors, else the default); every reader past that point reads :attr:`turn_cap`.
@@ -9202,7 +9294,7 @@ class RunConfig:
     # ``--replace``: may this whole-set run DISCARD a run already measured into ``--out``?
     # Default False — see :func:`_occupied_out_refusal`, the rung that reads it.
     replace: bool = False
-    # ``--no-run-pointer``: this run never moves the workspace's ``.last_run`` (:func:`_publish_run_pointer`).
+    # ``--no-run-pointer``: this run never moves the project folder's ``.last_run`` (:func:`_publish_run_pointer`).
     # A side run into its own --out — regression replays — must not become "the latest run" a later
     # command reads. Default False: an ordinary run publishes the pointer.
     no_run_pointer: bool = False
@@ -9231,6 +9323,8 @@ class RunConfig:
     # The gathered strategy's exclusive resources instead of that clamp (:func:`_lease_resources`): one lease pool per
     # resource, ``concurrency`` and the trials untouched; empty when the bench declares none.
     resource_leases: tuple[_LeaseSpec, ...] = ()
+    #: Which mock the run talks to and whether it claims its address's env commit; set by :func:`_pin_env_claim` when the run opens.
+    mock_pin: MockPin = MockPin()
 
     @property
     def is_partial(self) -> bool:
@@ -9280,17 +9374,17 @@ class RunConfig:
     def is_scored(self) -> bool:
         """An eval set was attached — a PRECONDITION for grading, never evidence of it.
 
-        Read the name narrowly. This says a ``--eval-set-id`` was passed, nothing more: the set
+        Read the name narrowly. This says an eval commit was named, nothing more: the set
         may resolve to zero policies, every judge may error, and a finalize may never complete.
         It must never be written into ``run_summary.json`` as ``scored`` — a key documented to
         mean "every row here was graded" — because that passes a statement about a command line
         off as a statement about a measurement. Grading claims come from
         :func:`_scenario_was_graded`; this only says whether one is even possible.
 
-        Truthiness, matching every other read of this field in the module — ``--eval-set-id ''``
+        Truthiness, matching every other read of this field in the module — an empty ``--eval-sha``
         must behave the same way everywhere.
         """
-        return bool(self.eval_set_id)
+        return bool(self.address.eval_sha)
 
     @property
     def turn_cap(self) -> int:
@@ -9316,7 +9410,7 @@ class RunConfig:
             for note in notes:
                 print(f'[regressions] WARNING: {note}', file=sys.stderr)
         return cls(
-            scenario_set_id=args.scenario_set_id,
+            address=args.address,
             # Empty ⇒ run the whole set (resolved via _resolve_run_scope's server fetch).
             scenario_ids=list(args.scenario_id or []),
             agent_module_path=Path(args.agent_module_path),
@@ -9324,7 +9418,6 @@ class RunConfig:
             trials=getattr(args, 'trials', 1),
             out=Path(args.out),
             mock_service_url=mock_service_url if mock_service_url is not None else args.mock_service_url,
-            eval_set_id=args.eval_set_id,
             max_turns=args.max_turns,
             max_turns_source='flag' if args.max_turns is not None else None,
             concurrency=args.concurrency,
@@ -9744,11 +9837,11 @@ def _print_summary(
     # Printed last so they are the final thing on screen.
     #
     # THREE cases, because collapsing them makes the banner misleading: a single line names
-    # the only cause it knows ("no --eval-set-id was passed") and therefore stays silent for
+    # the only cause it knows ("no --eval-sha was passed") and therefore stays silent for
     # a run that DID pass one and still measured nothing.
     if not scored:
         if not eval_set_attached:
-            print('NOT SCORED: no --eval-set-id was passed, so no policy was evaluated. Every 0.000 above means "not measured", not "failed".')
+            print('NOT SCORED: no --eval-sha was passed, so no policy was evaluated. Every 0.000 above means "not measured", not "failed".')
         elif graded_count:
             print(
                 f'PARTIALLY SCORED: only {graded_count} of {total} scenario(s) in this summary produced a policy '
@@ -10053,16 +10146,16 @@ async def _read_run_scope(cfg: RunConfig, settings: Settings) -> tuple[str, list
 
 
 async def _resolve_run_scope(cfg: RunConfig, settings: Settings) -> tuple[str, list[str]]:
-    """Resolve ``(dataset_name, scenario_ids)`` from ONE key-free ``GET /scenario-sets/{id}``.
+    """Resolve ``(dataset_name, scenario_ids)`` from ONE key-free read of the scenario commit.
 
     dataset_name — the backend set's human dataset name: the SAME name the
     dataset-upload path targets, so per-scenario tracing (``prepare_run``) and the
     set-level experiment lifecycle register against the ONE provider dataset the
     upload creates — that shared identity is what makes the run appear on the
     uploaded dataset's Experiments tab (LangSmith) / Dataset Runs (Langfuse).
-    Best-effort: a fetch failure degrades to the scenario-set id so identity
+    Best-effort: a fetch failure degrades to the scenario commit's label so identity
     resolution can never block a run. The one exception is a 404,
-    which raises ``RuntimeError`` whatever the ids: the backend answered and does not hold
+    which raises ``RuntimeError`` whatever the commits: the backend answered and does not hold
     the set, so this runner points at a different backend than the one that generated it,
     and every thread would die on it after the run had started spending.
 
@@ -10075,7 +10168,7 @@ async def _resolve_run_scope(cfg: RunConfig, settings: Settings) -> tuple[str, l
     try:
         client = build_default_client(settings)
         try:
-            fetched = await client.fetch_scenario_set(cfg.scenario_set_id)
+            fetched = await client.fetch_commit_scenario_set(cfg.address.workspace_id, cfg.address.scenario_sha)
         finally:
             await client.aclose()
     except CreditRefused:
@@ -10085,25 +10178,25 @@ async def _resolve_run_scope(cfg: RunConfig, settings: Settings) -> tuple[str, l
         _reraise_outage(exc)  # the read waited out the transient budget; the caller stops the run as unavailable
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
             raise RuntimeError(
-                f'{settings.endpoint.url} does not hold scenario set {cfg.scenario_set_id} (HTTP 404): this runner points at a '
+                f'{settings.endpoint.url} does not hold scenario set {cfg.address.scenario_label} (HTTP 404): this runner points at a '
                 'different backend than the one that generated it. Log in to the generating backend (`plurai login` with PLURAI_URL naming it, '
                 f'or export {URL_ENV} and {TOKEN_ENV}) and retry.'
             ) from exc
         fetched = None
     except Exception:  # noqa: BLE001 — best-effort for identity; fatal below only for run-all
         fetched = None
-    dataset_name = (fetched.dataset_name if fetched else None) or cfg.scenario_set_id
+    dataset_name = (fetched.dataset_name if fetched else None) or cfg.address.scenario_label
     if cfg.scenario_ids:
         _announce_replay_plan_gaps(cfg, cfg.scenario_ids)
         return dataset_name, cfg.scenario_ids
     if fetched is None:
         raise RuntimeError(
-            f'--scenario-id omitted (run the whole set) but scenario set {cfg.scenario_set_id} '
+            f'--scenario-id omitted (run the whole set) but scenario set {cfg.address.scenario_label} '
             'could not be fetched to enumerate its scenarios — check the backend configuration (`plurai login --status`), or pass --scenario-id explicitly.'
         )
     scenario_ids = [s.folder_name for s in (fetched.scenarios or []) if s.folder_name]
     if not scenario_ids:
-        raise RuntimeError(f'--scenario-id omitted (run the whole set) but scenario set {cfg.scenario_set_id} lists no scenarios — nothing to run.')
+        raise RuntimeError(f'--scenario-id omitted (run the whole set) but scenario set {cfg.address.scenario_label} lists no scenarios — nothing to run.')
     _announce_replay_plan_gaps(cfg, scenario_ids)
     return dataset_name, scenario_ids
 
@@ -11172,7 +11265,7 @@ def _unique_run_name(cfg: RunConfig, *, base: str | None = None) -> str:
     explicit = cfg.run_name or os.environ.get('PLURAI_EXPERIMENT_RUN_NAME')
     if explicit:
         return explicit
-    return f'run-{base or cfg.scenario_set_id}-{int(time.time())}'
+    return f'run-{base or cfg.address.scenario_label}-{int(time.time())}'
 
 
 async def _setup_experiment(
@@ -11186,14 +11279,14 @@ async def _setup_experiment(
     exits non-zero. ``upload_metadata`` is the provider-keyed mapping the upload persisted
     next to the artifacts — round-tripped OPAQUELY to ``run_experiment_set`` (which
     provider keys it carries is the sink's own business). ``policy_names`` is empty when
-    no ``--eval-set-id`` is given (the experiment then shows rollup-only columns).
+    no eval commit is given (the experiment then shows rollup-only columns).
     """
     await sink.warm_once()
     # The orchestrator never closes the shared sink/provider — the experiment tasks run
     # after this and emit their spans on it; the driver (_run_as_experiment) owns the close.
     async with _build_orchestrator(cfg, settings, sink) as orch:
         try:
-            upload = await orch.upload_datasets(scenario_set_id=cfg.scenario_set_id, out_dir=cfg.out, scenario_ids=scenario_ids)
+            upload = await orch.upload_datasets(address=cfg.address, out_dir=cfg.out, scenario_ids=scenario_ids)
         except Exception as exc:  # noqa: BLE001 — surface a clear failure, do not crash the runner
             print(f'[experiment] dataset upload failed: {type(exc).__name__}: {exc}', file=sys.stderr)
             return None
@@ -11220,13 +11313,13 @@ async def _setup_experiment(
             return None
 
         policy_names: list[str] = []
-        if cfg.eval_set_id:
+        if cfg.is_scored:
             # This fetch is NOT the gate — ``_preflight_eval_set`` already ran, earlier and
             # cheaper, before the upload above. This one wants the NAMES (for the experiment's
             # columns) and keeps its deliberately weaker posture: missing names cost columns,
             # not correctness, so it degrades to a warning where the gate hard-fails.
             try:
-                policy_names = await orch.client.fetch_eval_set_policies(cfg.eval_set_id)
+                policy_names = (await orch.client.fetch_commit_eval_set(cfg.address.workspace_id, cfg.address.require_eval_sha())).policies
             except Exception as exc:  # noqa: BLE001 — degrade to rollup-only columns, never abort
                 print(f'[experiment] eval-set policy fetch failed: {type(exc).__name__}: {exc}', file=sys.stderr)
 
@@ -11261,7 +11354,7 @@ def _run_as_experiment(cfg: RunConfig, settings: Settings, sink: _ExperimentSink
     # The dataset identity for the summary's platform link: the uploaded set's human
     # dataset name when the run-all enumeration fetched it, else the scenario-set id
     # (the same fallback identity _resolve_run_scope itself degrades to).
-    dataset_name = cfg.scenario_set_id
+    dataset_name = cfg.address.scenario_label
     if not scenario_ids:
         dataset_name, scenario_ids = resolved_name, resolved_ids
     # Same gate, same placement argument, on the other strategy. Both, or an
@@ -11324,7 +11417,7 @@ def _run_as_experiment(cfg: RunConfig, settings: Settings, sink: _ExperimentSink
     try:
         failures = sink.run_experiment_set(
             upload_metadata=upload_metadata,
-            default_dataset_name=cfg.scenario_set_id,
+            default_dataset_name=cfg.address.scenario_label,
             run_name=experiment_run_name,
             scenario_ids=scenario_ids,
             run_one=_make_task_runner(
@@ -11457,7 +11550,7 @@ def _sidecar_mock_mode(agent_module_path: Path | None) -> str | None:
     Content this version cannot read resolves to ``None`` and SAYS SO, on the same terms as its
     two siblings (``.mock_service_url``, ``.observability``). Silence here is not free: the
     default that fills the gap is ``connect``, which is the one posture that ARMS
-    :func:`_preflight_mock_service` — so a mockless workspace with an annotated ``.run_mode``
+    :func:`_preflight_mock_service` — so a mockless project folder with an annotated ``.run_mode``
     and a leftover pin could be refused for a mock it never intended to dial. First line only,
     for the same reason the url sidecar takes one: a hand-appended note is cheap to survive.
     """
@@ -11475,20 +11568,22 @@ def _sidecar_mock_mode(agent_module_path: Path | None) -> str | None:
 
 
 #: Workdir sidecar carrying the per-turn budget a developer declared for THIS agent.
-#: Machine-local like ``.run_mode``: it describes one workspace's agent, not the suite.
+#: Machine-local like ``.run_mode``: it describes one project folder's agent, not the suite.
 _TURN_TIMEOUT_SIDECAR = '.turn_timeout'
 
 #: Workdir sidecar carrying the deployed mock's URL — written by the setup/deploy flow beside
 #: ``.run_mode``. Same posture as ``.run_mode``: a DECLARATION.
 _MOCK_SERVICE_URL_SIDECAR = '.mock_service_url'
+#: The pin source of a mock url derived from the env commit the run's address names.
+_ADDRESS_PIN = "the run's env commit"
 
-#: Workdir sidecar carrying the observability posture the setup flow decided for this workspace
+#: Workdir sidecar carrying the observability posture the setup flow decided for this project folder
 #: (``isolated`` | ``recording``). See :data:`~plurai.settings.ObservabilityPosture` for why the
 #: default is isolation rather than "whatever the environment says".
 _OBSERVABILITY_SIDECAR = '.observability'
 
 #: The ONE sidecar in this block the runner WRITES instead of reading. Every name above is a
-#: DECLARATION the workspace makes to the runner; this is the runner's single statement back —
+#: DECLARATION the project folder makes to the runner; this is the runner's single statement back —
 #: the absolute ``--out`` of the last invocation that actually ran rows, one line.
 #:
 #: Its consumers are the plurai-simulation plugin's post-run blocks, each of which reads it as
@@ -11529,7 +11624,7 @@ def _read_sidecar(agent_module_path: Path | None, name: str) -> str | None:
     UTF-16 by a PowerShell redirect would kill the whole invocation with a traceback).
 
     ABSENT and UNUSABLE are different answers, and only the first one is silent. No file is the
-    ordinary case — the workspace declared nothing, and saying so every run would be noise. A
+    ordinary case — the project folder declared nothing, and saying so every run would be noise. A
     file that IS there and cannot be read is a declaration this run is about to ignore, and the
     default that then applies is a policy nobody chose: a truncated or root-owned
     ``.mock_service_url`` that resolved to ``None`` here would drop the pin, and the run would
@@ -11564,14 +11659,14 @@ def _read_sidecar(agent_module_path: Path | None, name: str) -> str | None:
 
 
 def _publish_run_pointer(cfg: RunConfig, out: Path) -> None:
-    """Point the workspace at the run this invocation just finalised: write ``.last_run``.
+    """Point the project folder at the run this invocation just finalised: write ``.last_run``.
 
     The runner is the only party that knows BOTH that a run finalised and where it wrote, so it
     is the only writer that can keep the pointer true. Anchored on
     ``cfg.agent_module_path.parent`` — the same workdir :func:`_read_sidecar` resolves every
     declaration from — and never on a walk-up for a ``plurai_sim/`` ancestor: the diagnose flow
     runs a SCRATCH copy of the harness with its own ``--out``, and a walk-up would let that
-    scratch run overwrite the real workspace's pointer with a path under a temp dir.
+    scratch run overwrite the real project folder's pointer with a path under a temp dir.
 
     ABSOLUTE, because the reader is a later shell with a cwd of its own: ``--out runs/out-A`` is
     kept verbatim by :meth:`RunConfig.from_args`, and a relative pointer silently resolves
@@ -11833,9 +11928,10 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
     ``--mock-mode`` > ``NETWORK__MOCK_MODE`` > ``<workdir>/.run_mode`` > ``'connect'``
     (the sidecar is the posture the setup flow DECLARED — lowest
     precedence, never sniffed from a failed connect);
-    ``--mock-service-url`` > ``NETWORK__MOCK_SERVICE_URL`` > ``<workdir>/.mock_service_url``
-    > ``None`` (nothing pinned it — the server's per-thread url is the only one). The SAME
-    four-rung shape as the posture directly above it, and for the same reason: the truth
+    ``--mock-service-url`` > ``NETWORK__MOCK_SERVICE_URL`` > the mock of the env commit the run's address names
+    (``<backend>/mock/<workspace>/<env sha>/``, in the ``connect`` posture) > ``<workdir>/.mock_service_url``
+    > ``None`` (nothing pinned it — the server's per-thread url is the only one). The same
+    shape as the posture directly above it, and for the same reason: the truth
     already exists on disk, and requiring it again per invocation is the duplication that
     manufactures the failure;
     """
@@ -11861,8 +11957,13 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
     if mock_service_url is not None:
         update['mock_service_url'] = mock_service_url
     elif not _declared_network_field(base, 'mock_service_url'):
+        posture = update.get('mock_mode', base.network.mock_mode)
+        committed_url = _address_mock_url(args, endpoint) if posture == 'connect' else None
         sidecar_url = _sidecar_mock_service_url(_agent_module_path(args))
-        if sidecar_url is not None:
+        if committed_url is not None:
+            update['mock_service_url'] = committed_url
+            print(f'[mock-url] {committed_url} (the mock of the env commit this run names; pass --mock-service-url to override)')
+        elif sidecar_url is not None:
             update['mock_service_url'] = sidecar_url
             print(f'[mock-url] {sidecar_url} (declared in {_sidecar_display(args, _MOCK_SERVICE_URL_SIDECAR)}; pass --mock-service-url to override)')
     # Per-turn budget, in precedence order. The env var is NOT re-read here — pydantic already
@@ -12231,6 +12332,54 @@ def _preflight_credentials(settings: Settings, base: str) -> GateFinding | None:
     )
 
 
+def _run_names_env_commit(args: argparse.Namespace) -> bool:
+    """Whether the run's address (flags, then the workspace manifest) names an env commit."""
+    address: RunAddress | None = getattr(args, 'address', None)
+    return address is not None and address.env_sha is not None
+
+
+def _address_mock_url(args: argparse.Namespace, endpoint: Endpoint) -> str | None:
+    """The address of the mock of the env commit the run names, behind the backend the run talks to; ``None`` when it names none.
+
+    The backend starts the mock of a commit on the first request to this address, so a run that names an env commit needs no
+    other address, and a url a file or a deploy left behind cannot name another commit.
+    """
+    address: RunAddress | None = getattr(args, 'address', None)
+    return address.mock_url(endpoint.url) if address is not None else None
+
+
+def _pin_env_claim(cfg: RunConfig, settings: Settings, pin_source: str | None) -> RunConfig:
+    """``cfg`` with its :class:`MockPin` set, and its address stripped of an env commit the run does not run on.
+
+    The run claims the env commit its address names only on the ``connect`` posture and on that commit's own mock: no url pinned
+    (the backend starts the mock of the commit) or a url equal to ``address.mock_url``. Any other url, or a posture whose mock the run
+    hosts itself, is a different mock, and recording the commit beside it would tie rows to content they did not run on. The line it
+    prints names the commit, the mock and the rung that moved the run there.
+    """
+    address = cfg.address
+    mode = str(settings.network.mock_mode)
+    url = settings.network.mock_service_url
+    committed = address.mock_url(settings.endpoint.url)
+    on_committed_mock = mode == 'connect' and (url is None or url.rstrip('/') == (committed or '').rstrip('/'))
+    if committed is not None and on_committed_mock:
+        return dataclasses_replace(cfg, mock_pin=MockPin(source=_ADDRESS_PIN, mock_mode=mode))
+    # Outside the `connect` posture a pinned url is a token, not an address: the run hosts its own stub.
+    pinned = url if mode == 'connect' else None
+    source = pin_source if pinned is not None else None
+    if address.env_sha is None:
+        return dataclasses_replace(cfg, mock_pin=MockPin(source=source, mock_mode=mode, url=pinned))
+    where = f'the mock at {pinned} ({source})' if pinned is not None else f'mock mode {mode}'
+    print(
+        f'[address] env commit {address.env_sha} is not claimed: this run uses {where}, not the mock of that commit. '
+        'The run is recorded without --env-sha; drop the override to measure on the mock of the commit.'
+    )
+    return dataclasses_replace(
+        cfg,
+        address=dataclasses_replace(address, env_sha=None),
+        mock_pin=MockPin(source=source, mock_mode=mode, url=pinned, dropped_env_sha=address.env_sha),
+    )
+
+
 def _mock_url_pin_source(args: argparse.Namespace, settings: Settings) -> str | None:
     """WHICH rung pinned this run's mock url, or ``None`` when nothing pinned one.
 
@@ -12242,9 +12391,8 @@ def _mock_url_pin_source(args: argparse.Namespace, settings: Settings) -> str | 
 
     The distinction exists because the two kinds of pin have opposite trust. A flag and an env
     var are acts of THIS invocation. ``.mock_service_url`` is a file five plugin sites write and
-    none deletes — ``undeploy_env`` SIGKILLs the mock and leaves it behind — so a stale copy is
-    the NORMAL state of a workspace between deploys, and the plugin's own documentation says as
-    much. See :func:`_preflight_mock_service` for what each one does when the probe fails.
+    none deletes — stopping a mock leaves the file behind — so a stale copy is the NORMAL state of a
+    project folder, and the plugin's own documentation says as much. See :func:`_preflight_mock_service` for what each one does when the probe fails.
     """
     if settings.network.mock_service_url is None:
         return None
@@ -12252,14 +12400,16 @@ def _mock_url_pin_source(args: argparse.Namespace, settings: Settings) -> str | 
         return '--mock-service-url'
     if _declared_network_field(Settings(), 'mock_service_url'):
         return 'NETWORK__MOCK_SERVICE_URL'
+    if _run_names_env_commit(args) and settings.network.mock_mode == 'connect':
+        return _ADDRESS_PIN
     return _MOCK_SERVICE_URL_SIDECAR
 
 
 def _preflight_mock_service(settings: Settings, *, pin_source: str | None = None) -> tuple[Settings, GateFinding | None]:
     """Check a PINNED mock url before the run spends anything. Returns ``(settings, invariant finding or None)``.
 
-    Runs only when this workspace pinned a url (``--mock-service-url`` /
-    ``NETWORK__MOCK_SERVICE_URL`` / ``.mock_service_url``) AND the posture is ``connect``. In
+    Runs only when this project folder pinned a url (``--mock-service-url`` /
+    ``NETWORK__MOCK_SERVICE_URL`` / the run's env commit / ``.mock_service_url``) AND the posture is ``connect``. In
     ``local`` / ``mockless`` the child hosts its own loopback stub and a pinned url is a token
     rather than an address, so probing it would refuse a run that never needed it; with nothing
     pinned there is no claim to check — the server hands each thread its own url.
@@ -12269,9 +12419,11 @@ def _preflight_mock_service(settings: Settings, *, pin_source: str | None = None
 
     * pinned by ``--mock-service-url`` or ``NETWORK__MOCK_SERVICE_URL`` — REFUSE. This invocation
       named that address; running it against something else is running a suite nobody asked for.
+    * derived from the env commit the run's address names — REFUSE. The run named that commit, and the backend starts its mock
+      on the first request, so a mock that answers nothing is a backend that is down or a commit it cannot run.
     * pinned by the ``.mock_service_url`` sidecar — WARN LOUDLY and DROP the pin, so the server
       supplies each thread its url. The file is written by five plugin sites and deleted by none,
-      ``undeploy_env`` leaves it behind, and the plugin's own docs call it "a stale per-run handle
+      stopping a mock leaves it behind, and the plugin's own docs call it "a stale per-run handle
       — don't rely on it"; refusing on it would kill a run over a file nobody chose to trust.
       Nothing is lost by proceeding: the localhost fallback this guard prevents only applies
       when NOTHING pinned a url, and here the pin is dropped precisely because it answered nothing.
@@ -12336,7 +12488,7 @@ def _preflight_mock_service(settings: Settings, *, pin_source: str | None = None
                 evidence={'mock_url': url, 'token_sent': token_sent},
                 observed={'pin_source': pin_source},
                 remedy=f"mock service rejects this run's credentials: GET {probe_url} answered 401, so every tool call and world read would be "
-                f'refused. Fix the credentials ({CREDENTIAL_FIX}), or re-deploy the env and refresh the url.',
+                f'refused. Fix the credentials ({CREDENTIAL_FIX}), or point --mock-service-url at a mock on the backend those credentials belong to.',
                 draft_ref=None,
             )
         return settings, None
@@ -12346,10 +12498,10 @@ def _preflight_mock_service(settings: Settings, *, pin_source: str | None = None
         print(
             f'[mock-url] WARNING: nothing answered GET {probe_url} across {PREFLIGHT_ATTEMPTS} attempts '
             f'({last_error}), and that url came from the {_MOCK_SERVICE_URL_SIDECAR} sidecar in the agent workdir — '
-            'a per-run handle the deploy flow writes and never deletes, so a stale one outlives the mock it named. '
+            'a per-run handle the plugin writes and never deletes, so a stale one outlives the mock it named. '
             'DROPPING it: the server supplies each thread its own url. '
-            f'If this run should have used a deployed mock, re-deploy the env (/use-env -> deploy_env) to refresh '
-            f'{_MOCK_SERVICE_URL_SIDECAR}, or delete it.',
+            f'If this run should have used a mock, name its env commit (--env-sha, or `env_sha` in the workspace manifest) so the run dials '
+            f"that commit's mock, or delete {_MOCK_SERVICE_URL_SIDECAR}.",
             file=sys.stderr,
         )
         return settings.model_copy(update={'network': settings.network.model_copy(update={'mock_service_url': None})}), None
@@ -12360,6 +12512,12 @@ def _preflight_mock_service(settings: Settings, *, pin_source: str | None = None
         if url.rstrip('/') != DEFAULT_MOCK_SERVICE_URL.rstrip('/')
         else ''
     )
+    way_out = (
+        'Check that the backend is reachable at the url the credentials name, or pass --mock-service-url / --mock-mode to say otherwise.'
+        if pin_source == _ADDRESS_PIN
+        else "Name the run's env commit (--env-sha, or `env_sha` in the workspace manifest) and drop the url, "
+        'or pass --mock-service-url / --mock-mode to say otherwise.'
+    )
     return settings, make_finding(
         PREFLIGHT_MOCK_UNREACHABLE,
         subject=url,
@@ -12367,8 +12525,7 @@ def _preflight_mock_service(settings: Settings, *, pin_source: str | None = None
         observed={'error': last_error},
         remedy=f'mock service unreachable: GET {probe_url} refused every connection across {PREFLIGHT_ATTEMPTS} attempts '
         f'({last_error}), and this invocation PINNED that url via {pin_source or "its configuration"}. Nothing would '
-        f'run against a real world.{fallback} Re-deploy the env (/use-env -> deploy_env) and refresh the url, or pass '
-        '--mock-service-url / --mock-mode to say otherwise.',
+        f'run against a real world.{fallback} {way_out}',
         draft_ref=None,
     )
 
@@ -12439,7 +12596,26 @@ def _replay_turn_only_refusal(cfg: RunConfig) -> str | None:
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = exit_codes.UsageParser(prog='plurai-run-simulation', description='Client-side end-to-end simulation runner.')
-    parser.add_argument('--scenario-set-id', required=True, help='UUID of the scenario set in backend storage.')
+    parser.add_argument(
+        '--workspace-id',
+        default=None,
+        help='The workspace whose commits the run uses. Falls back to `workspace_id` in the workspace manifest (plurai.env.yaml, beside simulate.py).',
+    )
+    parser.add_argument(
+        '--scenario-sha',
+        default=None,
+        help="Commit of the workspace's scenario set. Falls back to `scenario_sha` in the workspace manifest. A run needs one.",
+    )
+    parser.add_argument(
+        '--eval-sha',
+        default=None,
+        help="Commit of the workspace's eval set. Falls back to `eval_sha` in the workspace manifest. Without one the run is not scored.",
+    )
+    parser.add_argument(
+        '--env-sha',
+        default=None,
+        help="Commit of the workspace's mock environment. Falls back to `env_sha` in the workspace manifest.",
+    )
     parser.add_argument(
         '--scenario-id',
         action='append',
@@ -12459,15 +12635,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         '--no-run-pointer',
         action='store_true',
-        help="Leave the workspace's .last_run pointer where it is. For a side run into its own --out (e.g. the "
+        help="Leave the project folder's .last_run pointer where it is. For a side run into its own --out (e.g. the "
         'regression replays) that later commands must not read as the latest run.',
     )
     parser.add_argument(
         '--mock-service-url',
         default=None,
-        help='Deployed mock-service URL. When omitted: $NETWORK__MOCK_SERVICE_URL, else the url the setup/deploy '
-        'flow persisted in `.mock_service_url` beside simulate.py, else the server-supplied per-thread url. A url '
-        'pinned by ANY of those three is health-probed before the run and REFUSES when nothing is serving it.',
+        help='Mock-service URL. When omitted: $NETWORK__MOCK_SERVICE_URL, else the mock of the env commit the run names '
+        '(--env-sha, or `env_sha` in the workspace manifest), else the url the setup flow persisted in '
+        '`.mock_service_url` beside simulate.py, else the server-supplied per-thread url. A url '
+        'pinned by ANY of those is health-probed before the run and REFUSES when nothing is serving it '
+        '(a stale `.mock_service_url` is dropped with a warning instead).',
     )
     parser.add_argument(
         '--mock-mode',
@@ -12489,7 +12667,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             f'Falls back to {command_run.ENV_VAR}; a run with neither is not grouped.'
         ),
     )
-    parser.add_argument('--eval-set-id', default=None, help='UUID of an eval set in backend storage (optional).')
     parser.add_argument(
         '--max-turns',
         type=int,
@@ -12730,18 +12907,38 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action='store_true',
         help='Record nothing to any observability platform for this run, whatever the '
         'environment says. This is also the DEFAULT posture — the flag remains for making it '
-        'explicit (and for overriding a workspace that declared `recording`).',
+        'explicit (and for overriding a project folder that declared `recording`).',
     )
     observability.add_argument(
         '--observability',
         action='store_true',
         help='Record this run to the enabled <SINK>__ENABLED sink. Required because recording is '
         'OPT-IN: sink flags are commonly set in a .env discovered by walking UP from the cwd, so a '
-        "run could be recorded into a customer's production workspace because of a parent directory "
-        'nobody was thinking about. Also settable as PLURAI_OBSERVABILITY=recording, or once per workspace '
+        "run could be recorded into a customer's production project because of a parent directory "
+        'nobody was thinking about. Also settable as PLURAI_OBSERVABILITY=recording, or once per project folder '
         'by writing `recording` into `.observability` beside simulate.py.',
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.address = _resolve_address_or_exit(parser, args)
+    return args
+
+
+def _resolve_address_or_exit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> RunAddress:
+    """The workspace and commits this run uses (flags, then the workspace manifest), announced; a bad combination is a usage error."""
+    module_path = _agent_module_path(args)
+    try:
+        address = resolve_run_address(
+            workdir=module_path.parent if module_path is not None else None,
+            workspace_id=args.workspace_id,
+            scenario_sha=args.scenario_sha,
+            eval_sha=args.eval_sha,
+            env_sha=args.env_sha,
+        )
+    except AddressError as refusal:
+        parser.error(str(refusal))
+    taken = f' (from the workspace manifest: {", ".join(sorted(address.from_manifest))})' if address.from_manifest else ''
+    print(f'[address] {" ".join(address.flags())}{taken}')
+    return address
 
 
 def _line_buffer_stdout() -> None:
@@ -12838,7 +13035,7 @@ def run_suite(cfg: RunConfig, settings: Settings, *, mock_pin_source: str | None
     # The MOCK's liveness, in the same slot and for a sharper reason: below this line both
     # strategies upload the provider dataset before a single scenario opens, so a run that
     # cannot start would otherwise leave a dataset behind in the customer's workspace. See
-    # _preflight_mock_service — it fires only for a workspace that PINNED a url, and what it
+    # _preflight_mock_service — it fires only for a project folder that PINNED a url, and what it
     # DOES about an unreachable one depends on which rung pinned it (a stale sidecar is dropped
     # with a warning, an explicit flag or env var is refused). It may hand back settings with the
     # pin removed, so the rest of the run reads what it returned, not what went in. A backend that never answered has no
@@ -12850,7 +13047,7 @@ def run_suite(cfg: RunConfig, settings: Settings, *, mock_pin_source: str | None
         gates.emit(mock_finding)
         if (code := _invariant_exit(None)) is not None:
             return code
-    cfg = dataclasses_replace(cfg, mock_service_url=settings.network.mock_service_url)
+    cfg = _pin_env_claim(dataclasses_replace(cfg, mock_service_url=settings.network.mock_service_url), settings, mock_pin_source)
     # Before --out is touched: the --trials postures that cannot take N samples (qualification, replay).
     if (trials_message := _trials_refusal(cfg)) is not None:
         print(f'ERROR: {trials_message}', file=sys.stderr)
@@ -12885,6 +13082,9 @@ def run_suite(cfg: RunConfig, settings: Settings, *, mock_pin_source: str | None
             )
         )
         return _invariant_exit(None) or exit_codes.REFUSED
+    if (address_message := _prior_address_refusal(cfg)) is not None:
+        print(f'ERROR: {address_message}', file=sys.stderr)
+        return exit_codes.REFUSED
     if (trials_out_message := _trials_out_refusal(cfg)) is not None:
         print(f'ERROR: {trials_out_message}', file=sys.stderr)
         return exit_codes.USAGE

@@ -42,10 +42,9 @@ function rateLimitWaitMs(retryNumber, retryAfterHeader, base = BACKOFF_BASE_SECO
 // it names ("no answer within ...", "Server disconnected") followed a request the mock may have run.
 const PROXY_CONNECT_FAILED = /^mock service for \S+ unreachable: Cannot connect to host\b/;
 
-// The other answers a 503 can carry that waiting does not change: an env held for a human, the capacity refusal, and every
-// credit kind (plurai/credit.py CREDIT_KINDS).
+// The other answers a 503 can carry that waiting does not change: the capacity refusal and every credit kind
+// (plurai/credit.py CREDIT_KINDS).
 const STANDING_REFUSAL_CODES = [
-  'awaiting_edit_finalize',
   'capacity_exhausted',
   'credit-refused',
   'credit-unavailable',
@@ -53,10 +52,6 @@ const STANDING_REFUSAL_CODES = [
   'insufficient-credit',
   'new-run-refused',
 ];
-
-// The standing refusals that outrank a typed unavailable block on the same answer: the capacity refusal and every credit
-// kind. An env held for a human does not, as in the Python client.
-const REFUSAL_CODES_THAT_OUTRANK_UNAVAILABLE = STANDING_REFUSAL_CODES.filter((code) => code !== 'awaiting_edit_finalize');
 
 // Connect-phase socket errors: the request never left, so a repeat cannot apply anything twice. A name that does not resolve
 // (ENOTFOUND, EAI_AGAIN) is nobody's outage and never waits; a reset, a broken pipe or a hang-up may follow a sent request.
@@ -80,7 +75,7 @@ function replyVerdict(statusCode, text) {
   // The backend's typed unavailable block, read by where it sits (never by its code): it already outlasted the backend's own
   // retries, so it is never waited out, whatever status carries it.
   // A credit or capacity code on the same answer wins, as it does in every other reader.
-  if (record.unavailable && typeof record.unavailable === 'object' && !REFUSAL_CODES_THAT_OUTRANK_UNAVAILABLE.includes(record.code)) return 'outage';
+  if (record.unavailable && typeof record.unavailable === 'object' && !STANDING_REFUSAL_CODES.includes(record.code)) return 'outage';
   if (statusCode === RATE_LIMITED_STATUS) return 'throttle';
   if (statusCode === 503) return STANDING_REFUSAL_CODES.includes(record.code) ? 'raise' : 'wait';
   if (statusCode === 502) {

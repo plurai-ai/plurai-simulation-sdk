@@ -188,15 +188,28 @@ HarnessFaultKind = Literal['harness_fault', 'mock_runtime_fault', 'provider_infr
 #: Why a ``/mock/execute`` call went unanswered (``plurai.MockRouteFault``), typed by who answered it.
 #: ``transport``: nothing that is the mock answered — a gateway 502/503/504 or a 429 throttle in front of it, or a refused,
 #: reset or timed-out connection; the route dropped this one call and a re-run answers it.
-#: ``held_for_edit``: a 503 holding the env until an interrupted edit session is finalized (a human's to clear).
-#: ``auth``: a 401/403, the token. ``not_deployed``: a 410. ``not_a_mock``: any other status, or a 2xx
-#: that is not JSON — something that is not a plurai mock answered. ``credit``: the backend refused the call for credit
-#: (a 402 or a 503 whose body names a credit kind); the credit block rides beside the cause. ``capacity``: the backend
-#: refused it because the provider refused its account (a body whose ``code`` is ``capacity_exhausted``, or a
+#: ``auth``: a 401/403, the token. ``not_deployed``: a 410 (``unknown_commit``: the workspace's env holds no such commit).
+#: The proxy's other refusals each have a cause: ``address_refused`` (400 ``mock_address_refused``), ``path_refused`` (400
+#: ``mock_path_refused``), ``smoke_failed`` (409 ``mock_smoke_failed``) and ``start_failed`` (502 ``mock_start_failed``).
+#: ``not_a_mock``: any other status, or a 2xx that is not JSON — something that is not a plurai mock answered.
+#: ``credit``: the backend refused the call for credit (a 402 or a 503 whose body names a credit kind); the credit block rides beside the cause.
+#: ``capacity``: the backend refused it because the provider refused its account (a body whose ``code`` is ``capacity_exhausted``, or a
 #: runtime fault whose cause is ``capacity``); the capacity block rides beside the cause. ``unavailable``: the backend said
 #: it is unavailable (an answer carrying the typed ``unavailable`` block, read by placement, or a runtime fault whose cause is
 #: ``unavailable``); the unavailable block rides beside the cause.
-MockRouteCause = Literal['transport', 'held_for_edit', 'auth', 'not_deployed', 'not_a_mock', 'credit', 'capacity', 'unavailable']
+MockRouteCause = Literal[
+    'transport',
+    'auth',
+    'not_deployed',
+    'address_refused',
+    'path_refused',
+    'smoke_failed',
+    'start_failed',
+    'not_a_mock',
+    'credit',
+    'capacity',
+    'unavailable',
+]
 
 
 def refusal_cause(credit: object | None, capacity: object | None, unavailable: object | None) -> MockRouteCause | None:

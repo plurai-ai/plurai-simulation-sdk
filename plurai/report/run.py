@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, Final, Literal, NamedTuple
 
+from plurai.artifact_address import ENV_KEY, EVAL_KEY, SCENARIO_KEY
 from plurai.report.outcome import DEFAULT_FAIL_ON_TAGS, CellOutcome, NotMeasuredClass, TrialVerdict, cell_outcome, tags_of
 
 RUN_SCHEMA: Final = 'plurai-run/1'
@@ -43,7 +44,8 @@ TIERS: Final[tuple[str, ...]] = ('catastrophic', 'failing', 'standard')
 #: The judges' outcome on one trial, as ``by_trial`` records it, for the outcomes that decide a trial.
 _DECIDED: Final[dict[str, TrialVerdict]] = {'failed': 'violated', 'passed': 'clear', 'na': 'not_applicable', 'deferred': 'deferred'}
 
-#: The mock answered 410: a human undeployed it, so a retry cannot fix it. The cause is infra, and the report names the fix.
+#: The mock answered 410 ``unknown_commit``: the workspace holds no such env commit, and a retry answers the same. The cause is
+#: infra, and the report names the fix. A ``run.json`` records the cause under this key, so the key is the name the cause keeps.
 NEEDS_REDEPLOY: Final = 'needs_redeploy'
 
 #: The reason on an invalid trial of a scenario the suite refused to run because it cannot be solved.
@@ -87,7 +89,31 @@ CAUSES: Final[dict[str, Cause]] = {
     'agent_raised': Cause('agent', 'the agent raised an error', 'fix the error the agent raises; its transcript and the job log name it'),
     'turn_budget': Cause('agent', 'the conversation hit the turn cap', _CHECK_TURNS),
     'absence_after_turn_cap': Cause('agent', 'the conversation hit the turn cap before the policy could be judged', _CHECK_TURNS),
-    NEEDS_REDEPLOY: Cause('infra', 'the mock environment is not deployed', 'deploy the mock environment again with `/use-env`; it is not retried'),
+    NEEDS_REDEPLOY: Cause(
+        'infra',
+        'the workspace holds no such mock environment commit',
+        'name an env commit the workspace holds in the workspace manifest (`env_sha`); it is not retried',
+    ),
+    'address_refused': Cause(
+        'suite',
+        'the backend refused the address of the mock',
+        'name the workspace by its plain name and the env by its full commit sha in the workspace manifest',
+    ),
+    'path_refused': Cause(
+        'suite',
+        'the backend refused the path of a mock call',
+        'give the env tool a plain name (no dot segment, control character, backslash, `?`, `#`, `;` or `%`) and commit the new env sha',
+    ),
+    'smoke_failed': Cause(
+        'suite',
+        'the committed env fails the mock contract check',
+        'edit the env until its checks pass, or regenerate it, and commit the new env sha',
+    ),
+    'start_failed': Cause(
+        'suite',
+        'the committed env did not start as a mock',
+        'edit the env until it starts, or regenerate it, and commit the new env sha; tell Plurai if it started before',
+    ),
     'unclean': Cause('infra', 'the measurement was not clean', _RERUN, retry=True),
     'sample_error': Cause('infra', 'a judge sample errored', _RERUN, retry=True),
     'unavailable': Cause('infra', 'the backend answered 503', _RERUN, retry=True),
@@ -116,8 +142,26 @@ UNKNOWN_CAUSE: Final = Cause('infra', 'an unrecognised cause', 'update the SDK; 
 #: A GitHub repository as ``owner/name``: what ``--github`` takes and what an expiry note quotes.
 REPO_SHAPE: Final = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 
-#: The suite ids a run records, by the name the report uses.
-_SUITE_ID_KEYS: Final[dict[str, str]] = {'scenarios': 'scenario_set_id', 'evals': 'eval_set_id', 'env': 'env_id', 'corpus': 'corpus_id'}
+#: The keys that name each kind of the suite a run scored, by the name the report uses, the key of the commit first: a run records the
+#: commit of the scenarios, the evals and the env, and the id of the corpus. The id keys are read only: a ``run.json`` that
+#: names the three kinds by id holds them, and the report of a pull request compares its run with a main run in that format.
+_SUITE_ID_KEYS: Final[dict[str, tuple[str, ...]]] = {
+    'scenarios': (SCENARIO_KEY, 'scenario_set_id'),
+    'evals': (EVAL_KEY, 'eval_set_id'),
+    'env': (ENV_KEY, 'env_id'),
+    'corpus': ('corpus_id',),
+}
+
+
+def _suite_ids(doc: Mapping[str, Any]) -> dict[str, str]:
+    """What each kind of the suite is named by in ``doc``: its commit, else its id, and nothing for a kind the run does not record."""
+    found: dict[str, str] = {}
+    for kind, keys in _SUITE_ID_KEYS.items():
+        for key in keys:
+            if _text(doc.get(key)):
+                found[kind] = doc[key]
+                break
+    return found
 
 
 class RunJsonError(ValueError):
@@ -676,7 +720,7 @@ def _run_of(
         unknown_tiers=tuple(scrub_surrogates(tier) for tier in unknown_tiers),
         quarantined=quarantined,
         retried=retried,
-        suite_ids={kind: doc[key] for kind, key in _SUITE_ID_KEYS.items() if _text(doc.get(key))},
+        suite_ids=_suite_ids(doc),
         env_alias=_text(doc.get('env_alias')),
         repo=_repo(doc.get('repo')),
         selection=_text(doc.get('selection')),

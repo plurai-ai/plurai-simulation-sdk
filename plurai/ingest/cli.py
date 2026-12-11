@@ -1438,7 +1438,7 @@ async def run_ingest(
     manifest to ``upload_run_artifacts_start`` verbatim records NOTHING: that tool re-validates
     through a three-field ``extra='ignore'`` model, so ``provenance`` is dropped in silence — no
     error, no warning, and a later replay reports the run as unverifiable. Read the block off this
-    output and pass ``eval_set_id`` / ``scenario_set_id`` / ``harness_fingerprint`` /
+    output and pass ``workspace_id`` / ``eval_sha`` / ``scenario_sha`` / ``harness_fingerprint`` /
     ``agent_version`` / ``sdk_version`` / ``sdk_identity`` as the tool's own parameters.
 
     A docstring in a function the caller never opens cannot guard the drop, so
@@ -2131,7 +2131,7 @@ _RUN_UPLOAD_TOOL = 'upload_run_artifacts_start'
 #: The provenance keys that tool DECLARES as parameters. Its MCP server ignores an undeclared
 #: argument, so a stamped key outside this tuple is named as manifest-only and never offered as an
 #: argument (nor its value printed). ``sdk_identity`` is a dict, printed as JSON; the rest are strings.
-_RUN_UPLOAD_PARAMS: tuple[str, ...] = ('eval_set_id', 'scenario_set_id', 'harness_fingerprint', 'agent_version', 'sdk_version', 'sdk_identity')
+_RUN_UPLOAD_PARAMS: tuple[str, ...] = ('workspace_id', 'eval_sha', 'scenario_sha', 'harness_fingerprint', 'agent_version', 'sdk_version', 'sdk_identity')
 
 
 def _print_provenance_handoff(manifest: IngestManifest, *, err: TextIO) -> None:
@@ -2528,7 +2528,7 @@ def _resolved_agent_version(args: argparse.Namespace) -> str | None:
     * a flag DISAGREEING -> the operator's word WINS, with a loud warning naming both. It is
       reported, not refused: an operator re-uploading an old run under a corrected tag is a real
       workflow, and this is the last field that should block an archive. The asymmetry with
-      ``scenario_set_id`` (which refuses) is deliberate and stays on the backend side.
+      ``scenario_sha`` (which refuses) is deliberate and stays on the backend side.
     """
     # `getattr`, because `_run_provenance` is also built from namespaces that carry no run dir
     # (identity checks, and any caller that only wants the version block). No run dir means no
@@ -2577,8 +2577,9 @@ def _run_provenance(args: argparse.Namespace) -> RunProvenance:
         # The identity that does not depend on dist metadata being fresh. Kept BESIDE
         # ``sdk_version`` rather than replacing it: backend readers key off the version string.
         sdk_identity=recorded_sdk_identity(),
-        eval_set_id=args.eval_set_id,
-        scenario_set_id=args.scenario_set_id,
+        workspace_id=args.workspace_id,
+        eval_sha=args.eval_sha,
+        scenario_sha=args.scenario_sha,
         harness_fingerprint=args.harness_fingerprint,
         agent_version=_resolved_agent_version(args),
     )
@@ -3049,7 +3050,8 @@ def _add_plan_only(parser: argparse.ArgumentParser, *, expect: str) -> None:
         action='store_true',
         help='Build the part exactly as a real run does (extraction, anonymization, scrub map and archive, so size and hash are the real ones) '
         'and print its entry with "planned": true, then stop. No request is made and no backend credentials are read; the audit log gets a '
-        '"planned" entry, never an upload, and nothing is shown as an upload disclosure. Under `anonymized` posture the workspace key is minted '
+        '"planned" entry, never an upload, and nothing is shown as an upload disclosure. '
+        'Under `anonymized` posture the pseudonym key of the project folder is minted '
         'if absent, so the real run scrubs under the same key.',
     )
     if expect == 'parts':
@@ -3112,7 +3114,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         'skills pass the plurai_sim directory; a hand run from the agent directory passes ".". '
         'Those two spellings do NOT share .plurai/ — under `anonymized` posture, switching '
         'spellings mints a second key and breaks pseudonym stability across runs, so pick one '
-        'per workspace and keep it.',
+        'per project folder and keep it.',
     )
 
 
@@ -3337,7 +3339,7 @@ def build_parser() -> argparse.ArgumentParser:
         '--scan-contract',
         default=None,
         type=expand_user_path,
-        help=f"The scan's scan_contract.json (it lives under the workspace's artifacts folder), delivered as {SCAN_CONTRACT_NAME}.",
+        help=f"The scan's scan_contract.json (it lives under the project folder's artifacts folder), delivered as {SCAN_CONTRACT_NAME}.",
     )
     _add_plan_only(descriptions, expect='many')
     descriptions.set_defaults(func=_cmd_descriptions)
@@ -3372,10 +3374,10 @@ def build_parser() -> argparse.ArgumentParser:
         # Built from the registry rather than written out: an entry added there and not here would
         # leave the help naming fewer readers than the CLI has.
         help=f'How to read the export. Built-in readers: {", ".join(sorted(TRACE_FORMAT_REGISTRY))}; defaults to {DEFAULT_SOURCE_FORMAT!r}. '
-        f'Any OTHER name is an ADAPTER: a YAML mapping document committed to the workspace at '
+        f'Any OTHER name is an ADAPTER: a YAML mapping document committed to the project folder at '
         f'<workspace-root>/{ADAPTER_DIR_NAME}/<name>.yaml (or under plurai_sim/), which says where in that format the conversation '
         'lives. The mapping is executed by the SDK, so the conversion is deterministic and the message bytes are carried verbatim. '
-        'An unknown name fails closed and lists what this workspace can read.',
+        'An unknown name fails closed and lists what this project folder can read.',
     )
     convert.add_argument(
         '--out-dir',
@@ -3466,14 +3468,19 @@ def build_parser() -> argparse.ArgumentParser:
     # the backend's ground-truth revision or build id — no client can know either authoritatively,
     # so the server enriches those at finalize (see plurai.ingest.manifest_models.RunProvenance).
     run.add_argument(
-        '--eval-set-id',
+        '--workspace-id',
         default=None,
-        help='The eval set this run was scored against (plurai_sim/.eval_set_id). Optional; omit it rather than guessing.',
+        help='The workspace whose commits the run used (`workspace_id` in plurai.env.yaml). Optional; omit it rather than guessing.',
     )
     run.add_argument(
-        '--scenario-set-id',
+        '--eval-sha',
         default=None,
-        help='The scenario set this run was driven from (plurai_sim/.scenario_set_id). Optional; omit it rather than guessing.',
+        help='The eval commit this run was scored against (`eval_sha` in plurai.env.yaml). Optional; omit it rather than guessing.',
+    )
+    run.add_argument(
+        '--scenario-sha',
+        default=None,
+        help='The scenario commit this run was driven from (`scenario_sha` in plurai.env.yaml). Optional; omit it rather than guessing.',
     )
     run.add_argument(
         '--harness-fingerprint',
@@ -3607,17 +3614,20 @@ def _add_fetch(sub: argparse._SubParsersAction) -> None:
     verbs = fetch.add_subparsers(dest='verb', required=True)
     policies = verbs.add_parser(
         'policies',
-        help='Sync a local policies_config.yaml from GET /eval-sets/{id}/policies.yaml; print state=<promoted|draft|unknown|absent>. '
-        'Refuses a DRAFT (exit 16) unless --allow-draft.',
+        help='Sync a local policies_config.yaml from the eval commit named by --workspace-id and --eval-sha; '
+        'print state=<promoted|draft|unknown|absent>. Refuses a DRAFT (exit 16) unless --allow-draft.',
     )
-    policies.add_argument('eval_set_id')
+    policies.add_argument('--workspace-id', default=None, metavar='ID', help='The workspace whose eval commit to read; needs --eval-sha.')
+    policies.add_argument('--eval-sha', default=None, metavar='SHA', help='The eval commit to read; needs --workspace-id.')
     policies.add_argument('--out', required=True, type=expand_user_path, metavar='FILE', help='The file to write (a temp file beside it, then a rename).')
     policies.add_argument('--allow-draft', action='store_true', help="Write an open edit session's draft too (for a scratch copy).")
-    policies.set_defaults(func=lambda args: fetch_commands.run_fetch_policies(args.eval_set_id, args.out, args.allow_draft))
+    policies.set_defaults(
+        func=lambda args: fetch_commands.run_fetch_policies(args.out, args.allow_draft, workspace_id=args.workspace_id, eval_sha=args.eval_sha)
+    )
     artifact = verbs.add_parser(
         'artifact', help='Download files through GET /artifacts/{id}/files/{relpath}; print "wrote <path>" or "missing <relpath>" per file.'
     )
-    artifact.add_argument('artifact_id')
+    artifact.add_argument('artifact_id', help='The id of a corpus. An env, scenario set or eval set is read by commit through the MCP fetch_artifact tool.')
     artifact.add_argument('relpaths', nargs='+', metavar='relpath')
     where = artifact.add_mutually_exclusive_group(required=True)
     where.add_argument('--dir', default=None, type=expand_user_path, metavar='DIR', help='Write each file to DIR/<relpath>.')

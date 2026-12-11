@@ -18,6 +18,11 @@ from plurai.report.render import Visibility, resolve_include_content
 #: author or the backend wrote about the scenario's content, so it is run content.
 _RUN_KEYS = (
     'schema',
+    'workspace_id',
+    'scenario_sha',
+    'eval_sha',
+    'env_sha',
+    # The id keys of a run.json that names the three kinds by id: the report reads them, so the stripped copy keeps them.
     'scenario_set_id',
     'eval_set_id',
     'env_id',

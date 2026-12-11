@@ -5,15 +5,19 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from dataclasses import dataclass
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import httpx
+import yaml
 from pydantic import Field
 
 from plurai import _http, command_run
+from plurai.artifact_address import RunAddress, commit_label, commit_path
 from plurai.orchestrator import thread_log
+from plurai.policies_answer import SESSION_HEADER, STATE_HEADER, header_value, parse_yaml, policy_bodies
 from plurai._endpoints import bearer_for_origin, resolve_document_reference, resolve_server_relative
 from plurai._protocol import QUARANTINE_REFUSAL_PREFIX, OrchestratorAdapterError, ScenarioQuarantined
 from plurai.content_parts import document_part_values
@@ -23,9 +27,9 @@ from plurai.host_effects import register_backend_token
 from plurai.orchestrator._retry import RetryConfig, request_with_retry
 from plurai.orchestrator.models import (
     AgentAction,
+    CommitScenarioSetResponse,
     CreateThreadRequest,
     CreateThreadResponse,
-    EvalSetPoliciesResponse,
     FailResponse,
     FinalizeJobStatusResponse,
     FinalizeJobSubmitResponse,
@@ -37,7 +41,6 @@ from plurai.orchestrator.models import (
     RescoreJobSubmitResponse,
     RescoreRequest,
     RescoreResult,
-    ScenarioSetFetchResponse,
     SerializedMessage,
     TurnWorld,
     UserActionResult,
@@ -246,23 +249,29 @@ def _quarantine_detail(response: httpx.Response | None) -> str | None:
     return safe_text(body[body.index(QUARANTINE_REFUSAL_PREFIX) :]) if QUARANTINE_REFUSAL_PREFIX in body else None
 
 
-def eval_set_policy_names(answer: EvalSetPoliciesResponse, eval_set_id: str) -> list[str]:
-    """The policy names off an eval-set answer, with the ONE degradation rule for a missing field.
+def _policy_names_of_yaml(text: str, label: str) -> list[str]:
+    """The policy names of a ``policies_config.yaml``: the top-level keys of the flat file."""
+    try:
+        policies = policy_bodies(parse_yaml(text))
+    except yaml.YAMLError as error:
+        raise ValueError(f'the policies of {label} are not valid YAML') from error
+    if policies is None:
+        raise ValueError(f'the policies of {label} are not a mapping of policy names')
+    return [str(name) for name in policies]
 
-    Module-level rather than inline in the fetch so the two readers of that response — the names
-    projection and the pre-flight, which needs the provenance beside them — cannot come to
-    disagree about what an omitted ``policies`` field means. It degrades to ``[]``, loudly: the
-    server is expected to return a list (possibly empty), and the pre-flight refuses a run over
-    an empty one for the same reason it refuses a genuinely empty set — a run that cannot
-    establish that it has policies must not be allowed to report that it graded any.
+
+@dataclass(frozen=True)
+class CommitEvalPolicies:
+    """The policies of one eval commit, with the state the backend's headers say about the bytes that answered.
+
+    ``state`` is the value of ``X-Plurai-Policies-State`` (``draft``, ``promoted`` or ``unknown``), and ``None`` when the answer carries no
+    such header: absence is a fact of its own and never reads as ``promoted``. ``edit_session_id`` is the open edit session's id, sent
+    only beside ``draft``.
     """
-    if answer.policies is None:
-        logger.warning(
-            'server omitted the policies field for eval set %s (contract violation); degrading to []',
-            eval_set_id,
-        )
-        return []
-    return answer.policies
+
+    policies: list[str]
+    state: str | None = None
+    edit_session_id: str | None = None
 
 
 #: Read timeout of the finalize poll GET, in seconds. httpx counts a read timeout per read, so it bounds the silence
@@ -270,6 +279,16 @@ def eval_set_policy_names(answer: EvalSetPoliciesResponse, eval_set_id: str) -> 
 #: chunk by chunk and never reaches it, while a poll left unanswered (a connection that went stale across a laptop
 #: sleep) is retried after this long instead of after the client's 1200 second read timeout.
 FINALIZE_POLL_READ_TIMEOUT_SECONDS = 30.0
+
+
+#: The scenario sets this process has read, by backend, workspace and commit. A commit never changes, and one run reads the same set at
+#: several steps (the solvability census, the run scope, the dataset upload), each with a client of its own.
+_COMMIT_SCENARIO_SETS: dict[tuple[str, str, str], CommitScenarioSetResponse] = {}
+
+
+def forget_commit_reads() -> None:
+    """Drop the scenario sets :meth:`OrchestratorClient.fetch_commit_scenario_set` holds."""
+    _COMMIT_SCENARIO_SETS.clear()
 
 
 class OrchestratorClient:
@@ -361,10 +380,9 @@ class OrchestratorClient:
 
     async def create_thread(
         self,
-        scenario_set_id: str,
+        address: RunAddress,
         scenario_id: str,
         *,
-        eval_set_id: str | None = None,
         agent_name: str = 'plurai-agent',
         agent_version: str = 'sim-1',
         max_turns: int = 5,
@@ -374,9 +392,8 @@ class OrchestratorClient:
         shape: Literal['dialog', 'pipeline'] | None = None,
     ) -> CreateThreadResponse:
         body = CreateThreadRequest(
-            scenario_set_id=scenario_set_id,
             scenario_id=scenario_id,
-            eval_set_id=eval_set_id,
+            **address.present(),
             agent_name=agent_name,
             agent_opens=agent_opens,
             shape=shape,
@@ -414,7 +431,7 @@ class OrchestratorClient:
         """Resolve server-relative paths in the thread payload against THIS client's base URL.
 
         The server advertises ``mock_service_url`` as a server-RELATIVE path
-        (``/mock/<env_id>/`` — a dedicated URL field, so a leading slash is unambiguous)
+        (``/mock/<workspace_id>/<env_sha>/`` — a dedicated URL field, so a leading slash is unambiguous)
         and any over-cap document folded into ``initial_agent_context`` as a
         self-describing ``<scheme>:///documents/...`` reference (scheme-tagged, because
         that dict is customer-schema data — resolution dispatches on the scheme, never
@@ -850,10 +867,9 @@ class OrchestratorClient:
         """Probe an ABSOLUTE url; return ``(status_code, body_code)``. Never raises.
 
         Used by the readiness gate on the scenario's ``mock_service_url``.
-        ``body_code`` is the backend's machine-readable discriminator (``restarting``
-        / ``awaiting_edit_finalize`` / ``needs_redeploy``) when the body carries one —
-        the gate branches on THAT, never on the human prose beside it, because two
-        503s here differ only in whether waiting can ever help.
+        ``body_code`` is the backend's machine-readable discriminator (``ports_exhausted``
+        / ``unknown_commit`` / ...) when the body carries one — the gate branches on
+        THAT, never on the human prose beside it.
 
         ``(None, None)`` means the probe never got an answer (transport failure).
         The client's bearer goes with the request only when ``url`` is under this client's
@@ -894,48 +910,41 @@ class OrchestratorClient:
         )
         return FailResponse.model_validate(response.json())
 
-    async def fetch_eval_set(self, eval_set_id: str) -> EvalSetPoliciesResponse:
-        """The WHOLE ``GET /eval-sets/{eval_set_id}/policies`` answer: names AND provenance.
+    async def fetch_commit_eval_set(self, workspace_id: str, sha: str) -> CommitEvalPolicies:
+        """The policy names of one commit of a workspace's eval set, with the state the backend's headers say.
 
-        The additive read endpoint the server exposes so the client can resolve policy names
-        before launching an experiment run. Raises ``httpx.HTTPStatusError`` on a non-2xx
-        (e.g. 404 for an unknown eval set id).
-
-        The response also carries ``state`` (``draft`` | ``promoted`` | ``unknown``) and, on a
-        draft, ``edit_session_id`` — which bytes answered. Only this method can see
-        them; :meth:`fetch_eval_set_policies` projects the names and drops the rest, and a reader
-        of the names alone cannot tell that a run launched during an open edit session scores the
-        session's mid-edit draft. ``state is None`` means the SERVER predates the
-        field, which is a fourth thing and never ``promoted``.
+        Calls ``GET /workspaces/{workspace_id}/evals/{sha}/policies.yaml`` and reads the names off the file's top-level keys.
+        ``state`` and ``edit_session_id`` are the backend's policies-state and edit-session headers, ``None``
+        when absent. Raises ``httpx.HTTPStatusError`` on a non-2xx (404 for a commit the backend does not hold) and ``ValueError`` for
+        a file that is not a mapping of policy names.
         """
         response = await self._request_with_retry(
-            lambda: self._client.get(f'/eval-sets/{eval_set_id}/policies'),
+            lambda: self._client.get(commit_path(workspace_id, 'evals', sha, 'policies.yaml')),
             idempotent=True,
-            endpoint='/eval-sets/{id}/policies',
+            endpoint='/workspaces/{workspace_id}/evals/{sha}/policies.yaml',
         )
-        return EvalSetPoliciesResponse.model_validate(response.json())
+        return CommitEvalPolicies(
+            policies=_policy_names_of_yaml(response.text, commit_label(workspace_id, sha)),
+            state=header_value(response, STATE_HEADER),
+            edit_session_id=header_value(response, SESSION_HEADER),
+        )
 
-    async def fetch_eval_set_policies(self, eval_set_id: str) -> list[str]:
-        """Fetch the policy names registered in an eval set — the names half of
-        :meth:`fetch_eval_set`, for the callers that only resolve evaluator columns.
+    async def fetch_commit_scenario_set(self, workspace_id: str, sha: str) -> CommitScenarioSetResponse:
+        """One commit of a workspace's scenario set, from ``GET /workspaces/{workspace_id}/scenarios/{sha}/scenario-set``.
+
+        A commit is whole, so the answer carries no generation status, and it never changes: a commit read once is held for the
+        process (:func:`forget_commit_reads` drops them).
         """
-        return eval_set_policy_names(await self.fetch_eval_set(eval_set_id), eval_set_id)
-
-    async def fetch_scenario_set(self, scenario_set_id: str) -> ScenarioSetFetchResponse:
-        """Fetch a scenario set's per-scenario inputs + metadata for dataset upload.
-
-        Calls ``GET /scenario-sets/{scenario_set_id}`` — the KEY-FREE endpoint the
-        server exposes so the client can gather scenario content and upload it to
-        whichever observability sink it holds keys for. Raises
-        ``httpx.HTTPStatusError`` on a non-2xx (e.g. 404 for an unknown set id) so
-        the caller can surface a clear error.
-        """
+        key = (self._base_url, workspace_id, sha)
+        if (held := _COMMIT_SCENARIO_SETS.get(key)) is not None:
+            return held
         response = await self._request_with_retry(
-            lambda: self._client.get(f'/scenario-sets/{scenario_set_id}'),
+            lambda: self._client.get(commit_path(workspace_id, 'scenarios', sha, 'scenario-set')),
             idempotent=True,
-            endpoint='/scenario-sets/{id}',
+            endpoint='/workspaces/{workspace_id}/scenarios/{sha}/scenario-set',
         )
-        return ScenarioSetFetchResponse.model_validate(response.json())
+        fetched = _COMMIT_SCENARIO_SETS[key] = CommitScenarioSetResponse.model_validate(response.json())
+        return fetched
 
 
 def build_default_client(settings: Settings) -> OrchestratorClient:

@@ -89,7 +89,7 @@ ObservabilityPosture = Literal['isolated', 'recording']
 #
 # The base budget leaves a slow but healthy turn room to finish, so a working agent does not
 # need its budget raised to complete a run. Turns beyond the budget are NOT accommodated by
-# design — a turn that overruns is the finding, not a bug; raise it per workspace via the ``.turn_timeout`` sidecar when that is
+# design — a turn that overruns is the finding, not a bug; raise it per project folder via the ``.turn_timeout`` sidecar when that is
 # genuinely expected.
 #
 # The workflow allowance. A mocked tool whose answer the backend computes live (a
@@ -258,7 +258,7 @@ class NetworkSettings(BaseModel):
     # ceiling that CANCELS an attempt is derived and internal
     # (``derive_scenario_hard_ceiling``) — a hang detector, not a knob.
     scenario_timeout: float | None = Field(default=None, ge=MIN_SECONDS, allow_inf_nan=False)
-    # The deployed mock's URL, when this workspace PINS one. Resolved from
+    # The deployed mock's URL, when this project folder PINS one. Resolved from
     # ``--mock-service-url`` > ``NETWORK__MOCK_SERVICE_URL`` > the workdir's
     # ``.mock_service_url`` sidecar (the same precedence ``mock_mode`` takes over ``.run_mode``);
     # ``None`` means nothing pinned it and the SERVER's per-thread url is the only one. Lives

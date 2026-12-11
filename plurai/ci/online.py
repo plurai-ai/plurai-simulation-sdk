@@ -1,5 +1,6 @@
-"""The online rules of ``plurai ci run`` and ``plurai ci validate --online``: the committed ids exist and link to each other
-within the recorded lineage, the org has credit, and every smoke name is in the committed scenario set.
+"""The online rules of ``plurai ci run`` and ``plurai ci validate --online``: the committed commits exist, the scenario and eval commits
+were checked as a pair (checking them when no result is stored), the corpus ids exist, the org has credit, and every smoke name is in the
+committed scenario set.
 
 Each rule that stops the run raises :class:`StopRun` carrying the :class:`~plurai.report.Stopped` that earns its heading and exit
 code. The errors of the backend pass through for the caller to map: :class:`~plurai.ci.backend.TokenRejected`, ``TokenRefused``
@@ -11,20 +12,19 @@ its own way.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from plurai.ci.backend import Artifact, Backend, BackendUnreachable, TokenRefused, TokenRejected
-from plurai.ci.config import SuiteIds
+from plurai.artifact_address import commit_label
+from plurai.ci.backend import AddressRefused, Artifact, Backend, BackendUnreachable, CommitRefused, TokenRefused, TokenRejected
+from plurai.ci.config import SuiteAddress
 from plurai.report import Stopped
-from plurai.report.render import IDS_FIX
 from plurai.report.run import TIERS
 
-#: A lineage longer than this is a loop or a corrupt record, not a history.
-_MAX_LINEAGE = 64
-
-#: An eval set whose scenario set link left the committed lineage: the evals were made for another set, and regenerating the
-#: scenario set from scratch is what breaks the link.
-_RELINK_FIX = f'relink the eval set to the committed scenario set, or regenerate the evals for it, and commit the new eval set id. Otherwise {IDS_FIX}'
+#: What the customer can do when the backend ran the pair check and stored no result: the backend has to be looked at.
+_PAIR_FIX = (
+    'run it again; if the backend keeps returning no result, ask for the check with `get_pair_check` and `run` true and report what it answers. '
+    'Nothing is committed either way, so the manifest stays as it is.'
+)
 
 
 class StopRun(Exception):  # noqa: N818 - a stop is a result, not an error condition
@@ -46,12 +46,14 @@ def stop_for(error: TokenRejected | TokenRefused | BackendUnreachable, *, repo: 
 
 @dataclass(frozen=True)
 class Suite:
-    """The four committed artifacts as the backend reads them."""
+    """The three commits and the corpora as the backend reads them."""
 
     scenarios: Artifact
     evals: Artifact
     env: Artifact
     corpus: tuple[Artifact, ...]
+    #: What the checks found that does not stop the run, for the report's notes: findings of the pair check, and a read that failed.
+    notes: tuple[str, ...] = ()
 
     @property
     def artifacts(self) -> tuple[Artifact, ...]:
@@ -63,106 +65,107 @@ class Suite:
 
     @property
     def policies(self) -> tuple[tuple[str, str], ...]:
-        """The policies of the eval set with their tiers; :func:`check_ids` has refused a read that has none or cannot place one."""
+        """The policies of the eval set with their tiers; :func:`check_suite` has refused a read that has none or cannot place one."""
         return self.evals.policy_tiers or ()
 
     def digests(self) -> dict[str, str]:
-        """Each committed id's pinned digest, for the ids that carry one."""
-        return {a.id: a.pinned_digest for a in self.artifacts if a.pinned_digest}
+        """Each corpus id's pinned digest, for the corpora that carry one. A commit is its own identity and has no digest."""
+        return {a.id: a.pinned_digest for a in self.corpus if a.pinned_digest}
 
     def drifted(self) -> tuple[str, ...]:
-        return tuple(a.id for a in self.artifacts if a.pinned_digest_drift)
+        return tuple(a.id for a in self.corpus if a.pinned_digest_drift)
 
 
-class Ancestry:
-    """Reads artifacts once each and follows the single copied-from id a read returns."""
-
-    def __init__(self, backend: Backend) -> None:
-        self._backend = backend
-        self._cache: dict[str, Artifact | None] = {}
-
-    def read(self, artifact_id: str) -> Artifact | None:
-        if artifact_id not in self._cache:
-            self._cache[artifact_id] = self._backend.artifact(artifact_id)
-        return self._cache[artifact_id]
-
-    def chain(self, artifact_id: str) -> frozenset[str]:
-        """``artifact_id`` and every ancestor the recorded lineage reaches, one read per step. A step the backend no longer
-        holds ends the chain."""
-        seen = [artifact_id]
-        current = self.read(artifact_id)
-        while current is not None and current.lineage and current.lineage not in seen and len(seen) < _MAX_LINEAGE:
-            seen.append(current.lineage)
-            current = self.read(current.lineage)
-        return frozenset(seen)
-
-
-def _require(ancestry: Ancestry, kind: str, artifact_id: str) -> Artifact:
-    artifact = ancestry.read(artifact_id)
+def _require_commit(backend: Backend, kind: str, address: SuiteAddress, artifact_kind: str, sha: str) -> Artifact:
+    try:
+        artifact = backend.commit_artifact(address.workspace_id, artifact_kind, sha)
+    except AddressRefused as refused:
+        raise StopRun(Stopped.address_refused(kind, address.workspace_id, sha)) from refused
     if artifact is None:
-        raise StopRun(Stopped.not_on_backend(kind, artifact_id))
+        raise StopRun(Stopped.not_on_backend(kind, commit_label(address.workspace_id, sha)))
+    return artifact
+
+
+def _require_corpus(backend: Backend, corpus_id: str) -> Artifact:
+    artifact = backend.artifact(corpus_id)
+    if artifact is None:
+        raise StopRun(Stopped.not_on_backend('corpus', corpus_id))
     if artifact.status != 'done':
         raise StopRun(
-            Stopped.ids_unavailable(
-                f'the committed {kind} is not published', f'the committed {kind} {artifact_id} is not published (status `{artifact.status}`)'
+            Stopped.suite_unavailable(
+                'the committed corpus is not published', f'the committed corpus {corpus_id} is not published (status `{artifact.status}`)'
             )
         )
     return artifact
 
 
-def _within(ancestry: Ancestry, owner: Artifact, *, owner_kind: str, role: str, committed: Sequence[str], committed_kind: str) -> None:
-    """Every link of ``owner`` with ``role`` is a committed id or an ancestor of one."""
-    allowed: frozenset[str] = frozenset().union(*(ancestry.chain(committed_id) for committed_id in committed))
-    for link in owner.links:
-        if link.role == role and link.id not in allowed:
-            outside = (
-                f'which is outside the lineage of the committed {committed_kind} {", ".join(committed)}'
-                if committed
-                else f'but no {committed_kind} is committed'
+def _pair_notes(address: SuiteAddress, backend: Backend) -> tuple[str, ...]:
+    """The findings of the pair check, as notes. A pair no operation checked is checked here, so a run never stops only because the
+    check is missing. Raises :class:`StopRun` for a check the backend refuses or runs without storing a result."""
+    try:
+        pair = backend.pair_check(address.workspace_id, address.scenario_sha, address.eval_sha)
+        if not pair.checked:
+            pair = backend.pair_check(address.workspace_id, address.scenario_sha, address.eval_sha, run=True)
+    except CommitRefused as refused:
+        raise StopRun(Stopped.suite_unavailable('the scenario and eval commits could not be checked as a pair', str(refused))) from refused
+    if not pair.checked:
+        raise StopRun(
+            Stopped.suite_unavailable(
+                'the check of the scenario and eval commits as a pair returned no result',
+                f'the scenarios {address.scenario_sha[:12]} and the evals {address.eval_sha[:12]} of workspace {address.workspace_id} have no pair check '
+                'after the backend ran it',
+                fix=_PAIR_FIX,
             )
-            raise StopRun(
-                Stopped.ids_unavailable(
-                    f'the {owner_kind} links a {committed_kind} that is not committed',
-                    f'the {owner_kind} {owner.id} links {committed_kind} {link.id}, {outside}',
-                    fix=_RELINK_FIX if role == 'scenario_set' else IDS_FIX,
-                )
-            )
+        )
+    return pair.notes
 
 
-def check_ids(backend: Backend, ids: SuiteIds) -> Suite:
-    """Every committed id exists and is published, and the links agree with the recorded lineage.
+def _marks(address: SuiteAddress, backend: Backend, scenarios: Artifact) -> tuple[Artifact, tuple[str, ...]]:
+    """``scenarios`` with the solvability marks the pair carries, and a note when they could not be read. A read of a commit says
+    every scenario is untested until it names the eval commit that grades it."""
+    try:
+        marked = backend.scenario_marks(address.workspace_id, address.scenario_sha, address.eval_sha)
+    except (CommitRefused, BackendUnreachable) as error:
+        return scenarios, (f'the solvability marks of the pair could not be read ({error}); no scenario is skipped as unsolvable here',)
+    return replace(scenarios, scenarios=marked.scenarios or scenarios.scenarios), ()
 
-    Raises :class:`StopRun` (not measured: suite, naming the pair) otherwise.
+
+def check_suite(backend: Backend, address: SuiteAddress) -> Suite:
+    """Every committed commit exists, its content can be read, the scenario and eval commits were checked as a pair, and every corpus
+    id exists and is published.
+
+    Raises :class:`StopRun` (not measured: suite, naming the commit or the id) otherwise.
     """
-    ancestry = Ancestry(backend)
-    scenarios = _require(ancestry, 'scenario set', ids.scenarios)
-    evals = _require(ancestry, 'eval set', ids.evals)
-    env = _require(ancestry, 'env', ids.env)
-    corpus = tuple(_require(ancestry, 'corpus', corpus_id) for corpus_id in ids.corpus)
-    _within(ancestry, evals, owner_kind='eval set', role='scenario_set', committed=(ids.scenarios,), committed_kind='scenario set')
-    _within(ancestry, evals, owner_kind='eval set', role='corpus', committed=ids.corpus, committed_kind='corpus')
-    _within(ancestry, scenarios, owner_kind='scenario set', role='corpus', committed=ids.corpus, committed_kind='corpus')
-    _within(ancestry, scenarios, owner_kind='scenario set', role='env', committed=(ids.env,), committed_kind='env')
+    scenarios = _require_commit(backend, 'scenario set', address, 'scenarios', address.scenario_sha)
+    evals = _require_commit(backend, 'eval set', address, 'evals', address.eval_sha)
+    env = _require_commit(backend, 'env', address, 'env', address.env_sha)
+    corpus = tuple(_require_corpus(backend, corpus_id) for corpus_id in address.corpus)
     if not evals.policy_tiers:
         raise StopRun(
-            Stopped.ids_unavailable(
-                'the policies of the committed eval set cannot be loaded', f'the policies of the committed eval set {ids.evals} cannot be loaded on the backend'
+            Stopped.suite_unavailable(
+                'the policies of the committed eval set cannot be loaded',
+                f'the policies of the committed eval set {address.eval_sha[:12]} of workspace {address.workspace_id} cannot be loaded on the backend',
             )
         )
     unknown = sorted({tier for _, tier in evals.policy_tiers if tier not in TIERS})
     if unknown:
         raise StopRun(
-            Stopped.ids_unavailable(
+            Stopped.suite_unavailable(
                 'the committed eval set has a policy tier this SDK does not know',
-                f'the committed eval set {ids.evals} names the tier {", ".join(unknown)}; this SDK knows {", ".join(TIERS)}',
+                f'the committed eval set {address.eval_sha[:12]} names the tier {", ".join(unknown)}; this SDK knows {", ".join(TIERS)}',
                 fix='update the SDK; a policy with a tier it cannot place would not count toward the check.',
             )
         )
     if not scenarios.scenarios:
         raise StopRun(
-            Stopped.ids_unavailable('the committed scenario set lists no scenarios', f'the committed scenario set {ids.scenarios} lists no scenarios')
+            Stopped.suite_unavailable(
+                'the committed scenario set lists no scenarios',
+                f'the committed scenario set {address.scenario_sha[:12]} of workspace {address.workspace_id} lists no scenarios',
+            )
         )
-    return Suite(scenarios, evals, env, corpus)
+    notes = _pair_notes(address, backend)
+    scenarios, mark_notes = _marks(address, backend, scenarios)
+    return Suite(scenarios, evals, env, corpus, (*notes, *mark_notes))
 
 
 def check_credits(backend: Backend) -> str | None:

@@ -228,9 +228,9 @@ _SCAN_SKIP_DIRS: Final[frozenset[str]] = frozenset(
 #: knowledge corpus, and on a trace-resumed suite the staged bundle's ``resume_pin.json`` with
 #: verbatim customer messages (a recorded regression's pin and ``issue_turn.json`` alike). Read as
 #: agent source, the customer's own conversations would surface as undeclared hosts and a
-#: workspace with a few runs would spend the file budget before the agent's module was reached. Pruned ONLY under that workdir: the names are generic (``runs``,
-#: ``artifacts``) and a customer's package by that name at the workspace root is agent source.
-#: The harness itself (``plurai_sim/simulate.py``, or one under a named env) stays in the walk —
+#: project folder with a few runs would spend the file budget before the agent's module was reached. Pruned ONLY under that workdir: the names
+#: are generic (``runs``, ``artifacts``) and a customer's package by that name at the project folder root is agent source.
+#: The harness itself (``plurai_sim/simulate.py``, or one under a named env folder) stays in the walk —
 #: it is customer-authored, and a hardcoded production host there is as real as one in the agent.
 PLUGIN_WORKDIR: Final = 'plurai_sim'
 _PLUGIN_OUTPUT_DIRS: Final[frozenset[str]] = frozenset(
@@ -423,13 +423,13 @@ _CREDENTIALED_URL_LITERAL = re.compile(r'\b[a-z][a-z0-9+.-]{1,15}://[^\s/"\']*@(
 #: do in any language it reads.
 _REGEX_ESCAPE_AFTER_AUTHORITY = '\\'
 
-#: What makes a directory somebody's workspace ROOT. Language-agnostic on purpose — the walk up
+#: What makes a directory somebody's project folder ROOT. Language-agnostic on purpose — the walk up
 #: stops at the first of these, so a Go agent stops at ``go.mod`` and a TS one at
 #: ``package.json`` — and every one is a file a customer actually commits.
 _WORKSPACE_MARKERS: Final[tuple[str, ...]] = ('.git', 'pyproject.toml', 'package.json', 'go.mod', 'Cargo.toml')
 
-#: How far UP the workspace walk may climb. A bound, not a guess: without one, a harness under a
-#: temp directory would resolve its "workspace" to the filesystem root and scan the machine.
+#: How far UP the project folder walk may climb. A bound, not a guess: without one, a harness under a
+#: temp directory would resolve its "project folder" to the filesystem root and scan the machine.
 _WORKSPACE_MAX_HOPS = 6
 
 
@@ -603,7 +603,7 @@ class ProbeResult:
 
 @dataclass(frozen=True, slots=True)
 class Declaration:
-    """What the workspace's ``plurai.config.yaml`` says about egress.
+    """What the project folder's ``plurai.config.yaml`` says about egress.
 
     A record rather than a tuple: a reader that unpacks positions silently keeps reading the old
     count when a fact is added.
@@ -967,7 +967,7 @@ class EgressPreflight:
         elif self.status == 'licensed_only':
             licensed = ', '.join(sorted({h.host for h in self.declared})) or '(none)'
             lines.append(
-                f"[egress] LICENSED-ONLY: every declared production host ({licensed}) is in this workspace's own "
+                f"[egress] LICENSED-ONLY: every declared production host ({licensed}) is in this project folder's own "
                 f'`{EGRESS_CONFIG_KEY}.allow_hosts`, so none was probed, and the agent-source scan read {self.scan_files_read} '
                 f'file(s) under {self.scan_root} ({self.scan_root_source}) without stopping early and found no other host. This is '
                 'a verdict BY DECLARATION, weaker than ISOLATED: it says the agent reaches only what it was licensed to reach, NOT '
@@ -1671,7 +1671,7 @@ def _resolve_roster(scanned: Sequence[str], *, anchor: Path) -> RosterRoot:
             f'the declared `{EGRESS_CONFIG_KEY}.discovery.scanned` roster contributed NONE of its {total} entries '
             f'({"all of them resolve outside the agent directory" if resolved else "not one of them exists on this machine"}), so '
             "the SCAN's own first-hand account of where this agent lives was DISCARDED; the agent-source scan root falls back to "
-            'the DERIVED workspace walk, which can climb into an enclosing monorepo.'
+            'the DERIVED project-folder walk, which can climb into an enclosing monorepo.'
         )
         return RosterRoot(path=None, total=total, warnings=tuple(warnings))
     # The common parent of everything the scan read. One file's directory when they share one;
@@ -1742,7 +1742,7 @@ def _resolve_scan_root(declaration: Declaration, *, fallback: Path) -> ScanRootR
     if unusable is not None:
         # Named for what ACTUALLY happens next: the ladder's next rung is the marker walk
         # whenever there is no usable roster.
-        following = 'the declared roster' if roster.path is not None else 'the DERIVED workspace walk'
+        following = 'the declared roster' if roster.path is not None else 'the DERIVED project-folder walk'
         logger.warning('egress: `%s.scan_root` names %s, which is not a directory; falling back to %s.', EGRESS_CONFIG_KEY, unusable, following)
         warnings.insert(
             0,
@@ -1823,7 +1823,7 @@ def scan_source_for_hosts(root: Path, *, known: set[str], known_env: set[str], w
     env_endpoints: list[str] = []
     live_workdir = workdir.resolve() if workdir is not None else None
     # The live WORKSPACE: the config's directory, or `plurai_sim/` when the config sits in the
-    # manage-envs layout `plurai_sim/envs/<name>/`.
+    # named-workspace layout `plurai_sim/envs/<name>/`.
     live_workspace = live_workdir
     if live_workdir is not None and live_workdir.parent.name == 'envs' and live_workdir.parent.parent.name == PLUGIN_WORKDIR:
         live_workspace = live_workdir.parent.parent
@@ -1888,7 +1888,7 @@ def scan_source_for_hosts(root: Path, *, known: set[str], known_env: set[str], w
                 generated_skipped.append(str(Path(dirpath) / filename))
                 continue
             # DOT-PREFIXED files strictly INSIDE the workdir are this pipeline's own state and
-            # backups — `.eval_set_id`, `.policies_config.baseline.yaml`,
+            # backups — `.policies_config.baseline.yaml`,
             # `.generation_trace.pre_extend.md`. Nothing a customer writes lives there under a
             # leading dot, and a host cited to `.policies_config.baseline.yaml` would be a
             # superseded copy of a file this pipeline generated, two removes from the agent.
@@ -1971,8 +1971,8 @@ def scan_source_for_hosts(root: Path, *, known: set[str], known_env: set[str], w
         )
     if duplicate_workdirs:
         warnings.append(
-            f'{len(duplicate_workdirs)} simulation workspace director(ies) under {root} (named `{PLUGIN_WORKDIR}/` or holding '
-            f'their own `{CONFIG_FILENAME}`) are NOT the workspace this run came from — first {duplicate_workdirs[0]}. They are '
+            f'{len(duplicate_workdirs)} simulation folder(s) under {root} (named `{PLUGIN_WORKDIR}/` or holding '
+            f'their own `{CONFIG_FILENAME}`) are NOT the folder this run came from — first {duplicate_workdirs[0]}. They are '
             "a stale copy of this pipeline's own output, so they were NOT walked and hosts inside them are not reported"
         )
     if generated_skipped:
@@ -1984,7 +1984,7 @@ def scan_source_for_hosts(root: Path, *, known: set[str], known_env: set[str], w
         )
     if workdir_dotfiles_skipped:
         warnings.append(
-            f'{len(workdir_dotfiles_skipped)} dot-prefixed file(s) inside the `{PLUGIN_WORKDIR}/` workspace were NOT '
+            f'{len(workdir_dotfiles_skipped)} dot-prefixed file(s) inside the `{PLUGIN_WORKDIR}/` folder were NOT '
             f"scanned — first {workdir_dotfiles_skipped[0]}. Those are this pipeline's own state and backups"
         )
     if dotenv_files:
@@ -2018,7 +2018,7 @@ def scan_source_for_hosts(root: Path, *, known: set[str], known_env: set[str], w
         warnings.append(
             f'the agent-source scan read ZERO files under {root} — the DISCOVERED-host channel is INERT for this agent, so '
             'the absence of undeclared-host hints below means "nothing was looked at", NOT "nothing is there". Check the '
-            'workspace root, and that the agent is written in a language this walk reads.'
+            'project folder, and that the agent is written in a language this walk reads.'
         )
     return SourceScan(
         hosts=tuple(sorted(found.values(), key=lambda h: h.host)),
@@ -2073,7 +2073,7 @@ def _licensed_only_blockers(
             WithheldReason(
                 'not_operator_allowed',
                 {'hosts': unlicensed},
-                f"{', '.join(unlicensed)} is not in this workspace's `{EGRESS_CONFIG_KEY}.allow_hosts` — it went unprobed because "
+                f"{', '.join(unlicensed)} is not in this project folder's `{EGRESS_CONFIG_KEY}.allow_hosts` — it went unprobed because "
                 "THIS RUN's own infrastructure allow list (the mock service, the Plurai backend) covers it, which is not a licence "
                 'the operator wrote',
             )

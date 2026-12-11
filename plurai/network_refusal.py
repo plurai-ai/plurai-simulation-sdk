@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 #: The schema tag of one line in a command's refusal record.
 RECORD_SCHEMA: Final = 'network_refusal/1'
 
-#: The file a command's refusals are appended to, under the workspace's ``.plurai/`` folder.
+#: The file a command's refusals are appended to, under the project folder's ``.plurai/`` folder.
 RECORD_FILENAME: Final = 'network_refusals.jsonl'
 
 #: The statuses other than a redirect that an egress control writes.

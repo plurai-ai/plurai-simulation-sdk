@@ -26,7 +26,14 @@ from plurai.verdicts import read_or_none as read_verdicts_or_none
 JUDGE_SAMPLES: Final = 3
 
 #: The mock's own failure to answer, by its typed cause, as the cause of the trial.
-_ROUTE_CAUSE: Final = {'transport': 'box_restart', 'held_for_edit': 'awaiting_edit_finalize', 'not_deployed': 'needs_redeploy'}
+_ROUTE_CAUSE: Final = {
+    'transport': 'box_restart',
+    'not_deployed': 'needs_redeploy',
+    'address_refused': 'address_refused',
+    'path_refused': 'path_refused',
+    'smoke_failed': 'smoke_failed',
+    'start_failed': 'start_failed',
+}
 _TIMEOUT_KINDS: Final = frozenset({'harness_scenario_timeout', 'harness_turn_timeout', 'harness_finalize_poll_timeout'})
 
 

@@ -69,19 +69,14 @@ _SESSION_DIALOG_MIN_MINOR = 4
 #: it is instead of announcing it (see ``_mocking.local``).
 DEFAULT_MOCK_SERVICE_URL = 'http://localhost:8199'
 
-#: Backend ``code`` discriminators on a ``/mock/<env_id>`` 503 (owned by the backend;
-#: the vocabulary is the "/mock route-state").
-#: ``restarting`` self-heals in seconds — the liveness watcher is already
-#: bringing the subprocess back. ``awaiting_edit_finalize`` does NOT: the env is
-#: held because an interrupted edit session still owes a finalize, which is
-#: blocked on a HUMAN up to the session TTL. Retrying the second one burns the
-#: whole budget on a wait that cannot end, so it is the one 503 we fail fast on.
-MOCK_503_RESTARTING = 'restarting'
-MOCK_503_AWAITING_EDIT_FINALIZE = 'awaiting_edit_finalize'
+#: Backend ``code`` discriminators of the ``/mock/<workspace_id>/<env_sha>`` proxy's refusals (owned by the backend). A client branches on
+#: the code, never on the prose. ``ports_exhausted`` is the proxy's only 503: every port for mocks is held by a request in flight, so a
+#: repeat a moment later is answered. ``unknown_commit`` (410) names a workspace whose env holds no such commit, and a repeat cannot change that.
+MOCK_PORTS_EXHAUSTED = 'ports_exhausted'
 
 #: Bounded retry for the answers that clear by themselves, applied to EVERY mock call (this client
 #: is urllib — the orchestrator's tenacity policy covers only the httpx REST client, so without
-#: this retry a ``restarting`` 503 becomes an instant stub fallback and fails the scenario on a
+#: this retry a ``ports_exhausted`` 503 becomes an instant stub fallback and fails the scenario on a
 #: condition that clears in seconds). The answers are a gateway 502, 503 or 504 and a connection
 #: failure (refused, reset, unresolvable): the backend is not there for a moment, and a backend upgrade
 #: is exactly that for about 35 seconds.
@@ -228,10 +223,9 @@ class MockServiceError(Exception):
     re-drive can help, and a defaulted value would let a new raise site read as one that answered.
 
     ``code`` is the backend's own machine-readable discriminator parsed off the
-    error body (``restarting`` / ``awaiting_edit_finalize`` / ``needs_redeploy``),
+    error body (``ports_exhausted`` / ``unknown_commit`` / ``mock_smoke_failed`` / ...),
     or ``None`` when the body carried none. It exists so callers branch on a
-    TYPED field instead of substring-matching the human ``error`` prose — two
-    503s with opposite remedies are otherwise indistinguishable.
+    TYPED field instead of substring-matching the human ``error`` prose.
 
     ``retry_after`` is the raw ``Retry-After`` header of the answer, when it carried one; the retry
     loop reads it on a 429. ``resets_at`` is the credit block's reset time (the free tier's), or the capacity block's, when
@@ -498,13 +492,12 @@ def _outage_rule(exc: MockServiceError, *, idempotent: bool) -> Literal['wait', 
     502 the proxy marked as never connected to the mock, and a connection that failed while it was being made. A 502, a 504 and a
     connection that broke after the request went out may follow a tool call the mock already ran, so a POST never repeats them
     and they fail the scenario unretried. A GET is a pure read: it also waits out a 502, a 504, a broken connection and a read
-    that timed out. Never waited: a 503 held for a human, a credit refusal, and a host name that does not resolve.
+    that timed out. Never waited: a credit refusal, and a host name that does not resolve.
     """
     connect_failed = exc.never_connected and exc.transport in ('refused', 'timeout') and not is_name_not_found(exc)
     broke_after_sending = exc.transport == 'refused' and not exc.never_connected
-    held_for_a_human = exc.code == MOCK_503_AWAITING_EDIT_FINALIZE  # a standing refusal on any status: waiting does not clear it
     repeatable_status = exc.status_code == 503 or exc.never_forwarded or (idempotent and exc.status_code in TRANSIENT_STATUS_CODES)
-    clears_by_itself = repeatable_status and not held_for_a_human and exc.code not in CREDIT_KINDS
+    clears_by_itself = repeatable_status and exc.code not in CREDIT_KINDS
     waits = connect_failed or _stalled_read(exc, idempotent=idempotent) or clears_by_itself or (idempotent and broke_after_sending)
     return 'wait' if waits else 'raise'
 
@@ -549,7 +542,7 @@ class MockServiceClient:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
             # The server answered with a non-2xx (e.g. the hosted /mock proxy's
-            # 401 auth-reject, 410 needs-redeploy, 502 mock-dead, 503 restarting).
+            # 401 auth-reject, 410 unknown-commit, 502 mock-dead, 503 ports-exhausted).
             body_text = self._read_http_error_body(e)
             code = parse_error_code(body_text)
             payload = _json_or_none(body_text)
@@ -601,9 +594,7 @@ class MockServiceClient:
         """Run *attempt*, retrying the answers that clear by themselves.
 
         A gateway 502, 503 or 504 and a connection failure are retried under the bounded budget above (what a POST may repeat
-        is :func:`_outage_rule`'s), a 503 unless the body's ``code`` is
-        ``awaiting_edit_finalize``: that marks a hold blocked on a human, so it fails fast on the
-        first answer (see MOCK_503_* above). A 429 is a rate limiter refusing before it forwards, so
+        is :func:`_outage_rule`'s). A 429 is a rate limiter refusing before it forwards, so
         it was never applied and is retried for every route: the wait follows ``Retry-After``, with
         jitter and a cap, under the SDK-wide budget in :mod:`plurai._http_retry`. The two budgets are
         independent, and a 429 is never reclassified as "not a mock". When *idempotent* (a GET, a pure

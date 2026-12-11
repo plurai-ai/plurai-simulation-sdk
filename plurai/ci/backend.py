@@ -15,16 +15,22 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date
 from typing import Any, Final
+from urllib.parse import quote
 
 import httpx
+from pydantic import ValidationError
 
 from plurai import _http, client_handshake
+from plurai.artifact_address import commit_label, commit_path
 from plurai.ci.isotime import parse_instant
+from plurai.orchestrator.models import PairCheckResponse, PairFindings
 from plurai._http_retry import backoff_seconds, parse_retry_after, throttled_wait
 
 #: Statuses a read is repeated on: the box restarting, a proxy timing out, a throttle.
 _RETRIED: Final = frozenset({429, 502, 503, 504})
 _ATTEMPTS: Final = 3
+#: The code of a 400 on a commit read whose address the backend refuses.
+COMMIT_ADDRESS_REFUSED: Final = 'commit_address_refused'
 _TIMEOUT_SECONDS: Final = 30.0
 #: How long the first reads of a run wait for a backend box that is being stopped or woken: it answers 503 until it is up.
 RESUME_SECONDS: Final = 120.0
@@ -65,6 +71,18 @@ class BackendUnreachable(BackendError):  # noqa: N818
     """The backend did not answer, or answered something this client cannot use, after the retries."""
 
 
+class AddressRefused(BackendError):  # noqa: N818
+    """The backend refused the address of a commit read (400 ``commit_address_refused``): the workspace id is not a plain workspace
+    name, or the artifact kind has no history. No retry changes it, and it is not an outage."""
+
+
+class CommitRefused(BackendError):  # noqa: N818
+    """The backend refused a read of a commit it does not hold (404 ``unknown_commit``) or an address it will not read (400).
+
+    The message is the backend's own, written for the customer.
+    """
+
+
 #: The refusals every call can meet: none is retried and none is a problem of the one call, so a caller that handles
 #: another failure of its call lets these through.
 REFUSALS = (TokenRejected, TokenRefused, UpgradeRefused)
@@ -81,13 +99,6 @@ def refuse(response: httpx.Response, route: str) -> None:
 
 
 @dataclass(frozen=True)
-class Link:
-    kind: str
-    id: str
-    role: str
-
-
-@dataclass(frozen=True)
 class CorpusDocument:
     """One source document of a published corpus: its name and a digest of its chunk texts."""
 
@@ -97,14 +108,14 @@ class CorpusDocument:
 
 @dataclass(frozen=True)
 class Artifact:
-    """``GET /artifacts/{id}`` for an id the backend holds."""
+    """``GET /artifacts/{id}`` for a corpus the backend holds, or ``GET /workspaces/{workspace_id}/{kind}/{sha}`` for a commit of one of the
+    three kinds that have history."""
 
     id: str
     kind: str
-    status: str
-    links: tuple[Link, ...] = ()
-    #: The id this artifact was copied from at a copy-on-write release.
-    lineage: str | None = None
+    #: A corpus's publication status; ``None`` for a commit, which is whole.
+    status: str | None
+    #: A corpus's digest of the documents it was published with.
     pinned_digest: str | None = None
     pinned_digest_drift: bool = False
     posture: str | None = None
@@ -119,6 +130,15 @@ class Artifact:
     @property
     def unsolvable(self) -> tuple[str, ...]:
         return tuple(name for name, state in self.scenarios if state == 'unsolvable')
+
+
+@dataclass(frozen=True)
+class PairCheck:
+    """The pair check route: whether the scenario commit and the eval commit were ever checked together, and what the check found."""
+
+    checked: bool
+    #: One line per finding, ready for a report's notes. Empty for a pair that was never checked and for a clean one.
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -148,6 +168,8 @@ class Backend:
     #: The seconds a 503 that outlived the retries is still read again for, spent across calls: the box resuming from a stop. Zero
     #: ends a 503 with the ordinary retries.
     resume_seconds: float = 0.0
+    #: The 200 answers to reads of a commit's content, by path. A commit never changes, so one run reads each path once.
+    _commit_reads: dict[str, httpx.Response] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.url = self.url.rstrip('/')
@@ -157,8 +179,10 @@ class Backend:
     def close(self) -> None:
         self.client.close()
 
-    def request(self, method: str, path: str, *, route: str | None = None) -> httpx.Response:
-        """The response to ``method path``. Raises :class:`TokenRejected`, :class:`TokenRefused`,
+    def request(
+        self, method: str, path: str, *, route: str | None = None, body: Mapping[str, Any] | None = None, headers: Mapping[str, str] | None = None
+    ) -> httpx.Response:
+        """The response to ``method path``, with ``body`` as its JSON. Raises :class:`TokenRejected`, :class:`TokenRefused`,
         :class:`UpgradeRefused` or :class:`BackendUnreachable`."""
         label = route or path
         response: httpx.Response | None = None
@@ -168,7 +192,7 @@ class Backend:
         while True:
             attempt += 1
             try:
-                response = self.client.request(method, path)
+                response = self.client.request(method, path, json=body, headers=headers)
                 failure = None
             except httpx.HTTPError as error:
                 response, failure = None, error
@@ -196,8 +220,14 @@ class Backend:
         raise BackendUnreachable(f'{label} did not answer ({type(failure).__name__})')
 
     def get(self, path: str, *, route: str) -> httpx.Response:
-        """``GET path`` with the token rules and retries of :meth:`request`."""
-        return self.request('GET', path, route=route)
+        """``GET path`` with the token rules and retries of :meth:`request`. A 200 answer for a commit of a workspace (``/workspaces/...``)
+        is kept, so a path is read once per run."""
+        if (held := self._commit_reads.get(path)) is not None:
+            return held
+        response = self.request('GET', path, route=route)
+        if response.status_code == 200 and path.startswith('/workspaces/'):
+            self._commit_reads[path] = response
+        return response
 
     def artifact(self, artifact_id: str) -> Artifact | None:
         """The artifact, or ``None`` when the backend holds no such id."""
@@ -207,6 +237,49 @@ class Backend:
         if response.status_code != 200:
             raise BackendUnreachable(f'GET /artifacts/{{id}} answered HTTP {response.status_code}')
         return _artifact(_json(response, 'GET /artifacts/{id}'))
+
+    def commit_artifact(self, workspace_id: str, kind: str, sha: str) -> Artifact | None:
+        """The meta of commit ``sha`` of the workspace's ``kind`` artifact, or ``None`` when the backend holds no such commit.
+
+        A commit is whole: it has no generation status, links, lineage or content digest, so only the names, counts and policy tiers
+        it holds are read.
+        """
+        route = 'GET /workspaces/{workspace_id}/{kind}/{sha}'
+        response = self.get(commit_path(workspace_id, kind, sha), route=route)
+        if response.status_code == 404:
+            return None
+        if response.status_code == 400 and code_of(response) == COMMIT_ADDRESS_REFUSED:
+            raise AddressRefused(f'{route} refused the address of {commit_label(workspace_id, sha)}')
+        if response.status_code != 200:
+            raise BackendUnreachable(f'{route} answered HTTP {response.status_code}')
+        return _commit(_json(response, route))
+
+    def pair_check(self, workspace_id: str, scenario_sha: str, eval_sha: str, *, run: bool = False) -> PairCheck:
+        """The pair check of the workspace's scenario commit and eval commit.
+
+        With ``run`` false it reads the stored result and starts nothing (``GET``). With ``run`` true the backend runs the check when no
+        result is stored (no model call) and stores it, so the answer is a checked pair (``POST``).
+        """
+        method = 'POST' if run else 'GET'
+        route = f'{method} /workspaces/{{workspace_id}}/scenarios/{{sha}}/pair/{{eval_sha}}'
+        response = self.request(method, commit_path(workspace_id, 'scenarios', scenario_sha, 'pair', eval_sha), route=route)
+        body = _commit_body(response, route)
+        try:
+            answer = PairCheckResponse.model_validate(body)
+        except ValidationError as error:
+            raise BackendUnreachable(f'{route} did not answer a pair check') from error
+        if not answer.checked:
+            return PairCheck(False)
+        return PairCheck(True, _pair_notes(answer.findings) if answer.findings is not None else ())
+
+    def scenario_marks(self, workspace_id: str, scenario_sha: str, eval_sha: str) -> Artifact:
+        """The scenario commit's meta with each scenario's solvability under the eval commit: ``untested``, ``solvable`` or ``unsolvable``.
+
+        A commit holds no verdict, so the read of a commit says nothing about solvability until it names the eval commit that grades it.
+        """
+        route = 'GET /workspaces/{workspace_id}/scenarios/{sha}?eval_sha='
+        response = self.request('GET', f'{commit_path(workspace_id, "scenarios", scenario_sha)}?eval_sha={quote(eval_sha, safe="")}', route=route)
+        return _commit(_commit_body(response, route))
 
     def credits(self) -> CreditState | None:
         """The org's credit state, or ``None`` when the backend exposes none: the route is absent, or its answer names no state."""
@@ -257,9 +330,49 @@ class Backend:
         return unknown
 
 
+def _pair_notes(findings: PairFindings) -> tuple[str, ...]:
+    """The lines a pair check's findings make: a policy whose guard or flow scope arms on no scenario, the other findings as they are
+    written, and a check that could not decide."""
+    notes: list[str] = []
+    if not findings.population_readable:
+        notes.append('the scenario commit held no scenario the pair check could read, so it decided nothing')
+    for rows, what in ((findings.dead_guards, 'applicability guard'), (findings.dead_flow_scopes, 'flow scope')):
+        for policy, why in (rows or {}).items():
+            notes.append(f'pair check: the {what} of policy `{policy}` arms on no scenario ({why})')
+    notes.extend(f'pair check: {line}' for line in findings.warnings or ())
+    if findings.unmeasured:
+        notes.append(f'pair check: not measured: {", ".join(findings.unmeasured)}')
+    return tuple(notes)
+
+
+def _commit_body(response: httpx.Response, route: str) -> Mapping[str, Any]:
+    """The JSON object a commit read answers. A 404 or a 400 names what the backend does not hold or will not read, in its own words;
+    any other answer that is not 200 is not usable."""
+    if response.status_code in (400, 404):
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        message = body.get('error') if isinstance(body, Mapping) else None
+        raise CommitRefused(message if isinstance(message, str) and message else f'{route} answered HTTP {response.status_code}')
+    if response.status_code != 200:
+        raise BackendUnreachable(f'{route} answered HTTP {response.status_code}')
+    return _json(response, route)
+
+
 def _service_key(row: Mapping[str, Any]) -> bool:
     identity = row.get('identity')
     return isinstance(identity, Mapping) and identity.get('type') == 'serviceAccount'
+
+
+def code_of(response: httpx.Response) -> str | None:
+    """The ``code`` of an error body, or ``None`` when the answer carries none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    code = body.get('code') if isinstance(body, Mapping) else None
+    return code if isinstance(code, str) else None
 
 
 def _json(response: httpx.Response, route: str) -> Mapping[str, Any]:
@@ -298,30 +411,42 @@ def _policy_tiers(raw: object) -> tuple[tuple[str, str], ...] | None:
     return tuple(rows)
 
 
-def _artifact(body: Mapping[str, Any]) -> Artifact:
+def _detail(body: Mapping[str, Any]) -> Mapping[str, Any]:
     raw = body.get('detail')
-    detail: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-    links = tuple(
-        Link(str(row['kind']), str(row['id']), str(row.get('role', '')))
-        for row in detail.get('links') or []
-        if isinstance(row, Mapping) and 'id' in row and 'kind' in row
-    )
-    scenarios = tuple(
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def _scenario_marks(detail: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    return tuple(
         (str(row['name']), str(row.get('solvability', 'untested'))) for row in detail.get('scenarios') or [] if isinstance(row, Mapping) and 'name' in row
     )
-    policy_tiers = _policy_tiers(detail.get('policy_tiers'))
-    lineage = detail.get('lineage')
+
+
+def _artifact(body: Mapping[str, Any]) -> Artifact:
+    """The corpus a read envelope says."""
+    detail = _detail(body)
     digest = detail.get('pinned_digest')
     return Artifact(
         id=str(body.get('id', '')),
         kind=str(body.get('kind', '')),
         status=str(body.get('status', '')),
-        links=links,
-        lineage=lineage if isinstance(lineage, str) and lineage else None,
         pinned_digest=digest if isinstance(digest, str) and digest else None,
         pinned_digest_drift=detail.get('pinned_digest_drift') is True,
         posture=detail.get('ingestion_posture') if isinstance(detail.get('ingestion_posture'), str) else None,
-        scenarios=scenarios,
-        policy_tiers=policy_tiers,
+        scenarios=_scenario_marks(detail),
+        policy_tiers=_policy_tiers(detail.get('policy_tiers')),
         documents=_documents(detail.get('documents')),
+    )
+
+
+def _commit(body: Mapping[str, Any]) -> Artifact:
+    """The commit a meta envelope says. A commit is whole: it has no status, digest or documents, only the scenarios with their
+    solvability and the policies with their tiers."""
+    detail = _detail(body)
+    return Artifact(
+        id=str(body.get('id', '')),
+        kind=str(body.get('kind', '')),
+        status=None,
+        scenarios=_scenario_marks(detail),
+        policy_tiers=_policy_tiers(detail.get('policy_tiers')),
     )

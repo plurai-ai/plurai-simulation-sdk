@@ -12,7 +12,7 @@ Wire shape — ARCHIVE-ONLY (snake_case; the backend accepts it via ``populate_b
 
     {"lease_id": "<uuid>", "checksum": "<sha256 of the .tar.gz>", "bytes": <archive size>,
      "posture": "raw" | "anonymized", "anon_key_fingerprint": "<hex>" | null,
-     "provenance": {"sdk_version": "...", "eval_set_id": "...", ...}}   # ingest-run only, present keys only
+     "provenance": {"sdk_version": "...", "eval_sha": "...", ...}}   # ingest-run only, present keys only
 
 There are NO per-member entries: the whole-archive ``checksum`` pins every member's bytes WITHIN a
 single upload — it is computed over the exact archive that is PUT, and the server re-verifies it on
@@ -22,7 +22,7 @@ the archive's content address. There is likewise NO ``id``/``set_id``/``job_id``
 the job/set id.
 
 **Run provenance on the wire.** A ``plurai ingest-run`` manifest also carries a ``provenance``
-block (:class:`RunProvenance`) — which eval set / scenario set the run was scored against, an opaque
+block (:class:`RunProvenance`) — which workspace and which eval / scenario commits the run was scored against, an opaque
 harness fingerprint, the agent's build tag, and the SDK's own version — so a later REPLAY of those
 artifacts can tell whether they still describe the current world. Every key is optional and absent
 keys are OMITTED rather than nulled. The backend model ignores unknown keys, so a backend that does
@@ -91,8 +91,9 @@ class RunProvenance(BaseModel):
     sdk_version: str = Field(min_length=1)
     #: The backend handles this run was driven against. Optional and absent-stays-absent, like
     #: every field below them.
-    eval_set_id: str | None = None
-    scenario_set_id: str | None = None
+    workspace_id: str | None = None
+    eval_sha: str | None = None
+    scenario_sha: str | None = None
     #: Opaque driver-computed digest of the harness file manifest. Never parsed here.
     harness_fingerprint: str | None = None
     #: WHICH SDK actually ran, from the LOADED module (:func:`plurai.identity.recorded_sdk_identity`: the build, never the install path).
@@ -103,10 +104,10 @@ class RunProvenance(BaseModel):
     sdk_identity: dict[str, Any] | None = None
     agent_version: str | None = None
 
-    @field_validator('eval_set_id', 'scenario_set_id', 'harness_fingerprint', 'agent_version', mode='before')
+    @field_validator('workspace_id', 'eval_sha', 'scenario_sha', 'harness_fingerprint', 'agent_version', mode='before')
     @classmethod
     def _blank_is_absent(cls, value: object) -> object:
-        """``--eval-set-id ''`` (an unset shell variable) is ABSENCE, not an empty id.
+        """``--eval-sha ''`` (an unset shell variable) is ABSENCE, not an empty sha.
 
         A caller interpolating a marker file that does not exist passes an empty string; stamping
         that would tell the backend an id was supplied and is blank — a mismatch it can act on —

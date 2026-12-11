@@ -1,5 +1,5 @@
-"""The offline half of ``plurai ci run`` and ``plurai ci validate``: ``ci.yaml``, the committed id files, the env alias and the
-SDK pin, read from the simulation directory with no backend and no token.
+"""The offline half of ``plurai ci run`` and ``plurai ci validate``: ``ci.yaml``, the workspace manifest, the corpus id file, the env
+alias and the SDK pin, read from the simulation directory with no backend and no token.
 
 Every problem is a :class:`Refusal` whose message names what to change; a command exits 65 (``REFUSED``) with it. A message
 names files by their path in the repository, never the runner's absolute path, and puts code and paths in backticks. The same
@@ -19,6 +19,7 @@ from typing import Any, Final
 import yaml
 
 from plurai import __version__
+from plurai.artifact_address import ADDRESS_KEYS, ENV_KEY, EVAL_KEY, SCENARIO_KEY, SHA_PATTERN, WORKSPACE_KEY, AddressError, RunAddress, parse_manifest_address
 from plurai.child_env import AgentEnvConfigError, declared_env, reserved_agent_env_reason, reserved_agent_env_refusal
 from plurai.ci.overrides import OverridesError, Rule, parse_overrides
 from plurai.report.outcome import DEFAULT_FAIL_ON_TAGS, REGRESSION_SCENARIO_PREFIX
@@ -37,7 +38,7 @@ DEFAULT_TRIALS: Final = 3
 #: A cell with fewer valid trials is not measured, so fewer trials than this can never pass.
 MIN_TRIALS: Final = 2
 
-#: What an id file, an env alias or a scenario name may be: it ends up in a URL path and in a file name.
+#: What a workspace id, an id file, an env alias or a scenario name may be: it ends up in a URL path and in a file name.
 _ID: Final = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 _SCENARIO: Final = re.compile(r'[^\s/\\]+')
 #: The start of the three lines git writes into a file it could not merge.
@@ -72,13 +73,14 @@ class CiConfig:
 
 
 @dataclass(frozen=True)
-class SuiteIds:
-    """The four committed ids: the suite a run scores."""
+class SuiteAddress:
+    """The suite a run scores: the workspace and one commit of each artifact kind, read from the workspace manifest, and the corpus ids."""
 
-    scenarios: str
-    evals: str
-    env: str
-    #: One id per knowledge base, in file order. An agent with no knowledge base commits none.
+    workspace_id: str
+    scenario_sha: str
+    eval_sha: str
+    env_sha: str
+    #: One id per knowledge base, in file order. An agent with no knowledge base commits none. A corpus has no history, so it is named by id.
     corpus: tuple[str, ...]
 
     @property
@@ -86,8 +88,12 @@ class SuiteIds:
         """The corpus ids as ``run.json`` records them: the one id, or all of them sorted and joined with commas; empty for none."""
         return ','.join(sorted(self.corpus))
 
+    def run_address(self) -> RunAddress:
+        """The workspace and the three commits as the address a run is given."""
+        return RunAddress(self.workspace_id, self.scenario_sha, self.eval_sha, self.env_sha)
+
     def as_run_fields(self) -> dict[str, str]:
-        fields = {'scenario_set_id': self.scenarios, 'eval_set_id': self.evals, 'env_id': self.env}
+        fields = self.run_address().present()
         return {**fields, 'corpus_id': self.corpus_text} if self.corpus else fields
 
 
@@ -97,7 +103,7 @@ class Offline:
 
     workdir: Path
     config: CiConfig
-    ids: SuiteIds
+    address: SuiteAddress
     #: The ``agent.env`` names the agent declares.
     agent_env: tuple[str, ...]
     simulate: Path
@@ -193,20 +199,12 @@ def load_config(workdir: Path) -> CiConfig:
 
 
 def _refuse_conflict(text: str, shown: str) -> None:
-    """Refuse an id file that holds git conflict markers: regenerating it would drop the id main already has."""
+    """Refuse a file that holds git conflict markers: regenerating it would drop the value main already has."""
     if any(line.startswith(_CONFLICT_MARKERS) for line in text.splitlines()):
         raise Refusal(
-            f"`{shown}` has a merge conflict; resolve it: take main's id and re-apply your edit with the skill that made it",
+            f'`{shown}` has a merge conflict; resolve it: pick one side, or edit again from the side that is kept',
             heading='an id file has a merge conflict',
         )
-
-
-def _identifier(value: str, shown: str) -> str:
-    if not _ID.fullmatch(value):
-        raise Refusal(
-            f'`{shown}` does not hold an id (it holds {value[:40]!r}); regenerate it with the skill that wrote it', heading='an id file does not hold an id'
-        )
-    return value
 
 
 def parse_corpus_ids(text: str, shown: str) -> tuple[str, ...]:
@@ -233,74 +231,54 @@ def _shown(workdir: Path, path: str | Path) -> str:
         return full.as_posix()
 
 
-@dataclass(frozen=True)
-class _SuiteId:
-    """A suite id that lives in more than one file: what it names, its marker file and its key in the env manifest."""
+def read_suite_address(workdir: Path, config: CiConfig, *, read: Callable[[str], str | None] | None = None) -> SuiteAddress:
+    """The workspace id, the three commits and the corpus ids of the working tree, or of any other source of the same files.
 
-    what: str
-    marker: str
-    key: str
-
-
-_SCENARIO_SET: Final = _SuiteId('scenario set', '.scenario_set_id', 'scenario_set_id')
-_EVAL_SET: Final = _SuiteId('eval set', '.eval_set_id', 'eval_set_id')
-_SUITE_IDS: Final = (_SCENARIO_SET, _EVAL_SET)
-
-
-@dataclass(frozen=True)
-class _Copy:
-    """One file that holds a suite id: its marker in the env folder or at the root, or its key in the env manifest."""
-
-    where: str
-    value: str
-
-
-def read_ids(workdir: Path, config: CiConfig, *, read: Callable[[str], str | None] | None = None) -> SuiteIds:
-    """The four committed ids of the working tree, or of any other source of the same files.
-
-    The env folder ``envs/<env>/`` is where the edit skills write a saved env's ids, so a scenario or eval set id is read from
-    the folder's marker, then from the manifest key, and from the root marker only when the folder holds no copy of it.
-    ``read(relative_path)`` returns a file's text or ``None`` when it is absent; the default reads ``workdir``. The suite diff
-    reads the ids at a git ref through it.
+    The workspace id and the commits are the keys of the manifest ``envs/<env>/plurai.env.yaml``, the one file the plugin writes them to; no
+    marker file holds a second copy. ``read(relative_path)`` returns a file's text or ``None`` when it is absent; the default reads
+    ``workdir``. The suite diff reads the address at a git ref through it.
     """
     reader = _reader(workdir, read)
-    manifest = _env_manifest(workdir, config.env, reader)
-    scenarios = _read_id(_suite_copies(workdir, config.env, manifest, reader, _SCENARIO_SET))
-    evals = _read_id(_suite_copies(workdir, config.env, manifest, reader, _EVAL_SET))
-    env = _env_id(workdir, config.env, manifest)
+    path = _manifest_path(config.env)
+    shown = _shown(workdir, path)
+    text = reader(path)
+    if text is None:
+        raise Refusal(
+            f'ci.yaml `env: {config.env}` has no manifest at `{shown}`; '
+            f'save the workspace under that alias (say "save this as workspace {config.env}"), or set `env` to an alias under `envs/`',
+            heading=f'the workspace {config.env} has no manifest',
+        )
+    _refuse_conflict(text, shown)
+    try:
+        held = parse_manifest_address(text, f'`{shown}`')
+    except AddressError as error:
+        raise Refusal(str(error), heading='the workspace manifest is not valid') from error
+    for key in ADDRESS_KEYS:
+        if key not in held:
+            raise Refusal(
+                f'`{shown}` records no `{key}`; generate or edit the workspace with its skill, which writes it, and commit the manifest',
+                heading=f'the workspace manifest records no {key}',
+            )
+    if not _ID.fullmatch(held[WORKSPACE_KEY]):
+        raise Refusal(
+            f'`workspace_id` in `{shown}` does not hold a workspace id (it holds {held[WORKSPACE_KEY][:40]!r}); restore the manifest from git',
+            heading='the manifest workspace_id is not an id',
+        )
+    for key in (SCENARIO_KEY, EVAL_KEY, ENV_KEY):
+        if not SHA_PATTERN.fullmatch(held[key]):
+            raise Refusal(
+                f'`{key}` in `{shown}` is not a commit sha (it holds {held[key][:44]!r}); a sha is 40 lowercase hex digits. '
+                'Restore the manifest from git, or regenerate it with the skill that wrote it',
+                heading=f'the manifest {key} is not a commit sha',
+            )
     corpus: tuple[str, ...] = ()
     for name in ('.corpus_ids', '.corpus_id'):
-        text = reader(name)
-        if text is not None:
-            corpus = parse_corpus_ids(text, _shown(workdir, name))
+        corpus_text = reader(name)
+        if corpus_text is not None:
+            corpus = parse_corpus_ids(corpus_text, _shown(workdir, name))
             if corpus:
                 break
-    return SuiteIds(scenarios, evals, env, corpus)
-
-
-def check_id_copies(workdir: Path, config: CiConfig) -> None:
-    """Refuse a scenario or eval set id whose copies (env folder marker, manifest key, root marker) hold different ids.
-
-    An edit writes one place; CI reads another. A disagreement means some copy names a suite the edit left behind, and which
-    one the user means is theirs to say, so the refusal names every copy and the id CI would read.
-    """
-    reader = _reader(workdir, None)
-    manifest = _env_manifest(workdir, config.env, reader)
-    for suite_id in _SUITE_IDS:
-        copies = _suite_copies(workdir, config.env, manifest, reader, suite_id)
-        if len({copy.value for copy in copies}) > 1:
-            held = ', '.join(f'{copy.where} holds {copy.value}' for copy in copies)
-            raise Refusal(
-                f'the copies of the {suite_id.what} id disagree: {held}. CI reads {_read_id(copies)} ({copies[0].where}). '
-                'Write the id the suite should test into every copy and commit them: run /simulation-ci, '
-                'whose readiness check asks which id to keep and writes it into each copy',
-                heading=f'the copies of the {suite_id.what} id disagree',
-            )
-
-
-def _read_id(copies: list[_Copy]) -> str:
-    """The id CI reads: the first copy, since :func:`_suite_copies` lists them in read order."""
-    return copies[0].value
+    return SuiteAddress(held[WORKSPACE_KEY], held[SCENARIO_KEY], held[EVAL_KEY], held[ENV_KEY], corpus)
 
 
 def _manifest_path(alias: str) -> str:
@@ -309,68 +287,6 @@ def _manifest_path(alias: str) -> str:
 
 def _reader(workdir: Path, read: Callable[[str], str | None] | None) -> Callable[[str], str | None]:
     return read or (lambda name: (workdir / name).read_text(encoding='utf-8') if (workdir / name).is_file() else None)
-
-
-def _suite_copies(workdir: Path, alias: str, manifest: Mapping[str, Any], reader: Callable[[str], str | None], suite_id: _SuiteId) -> list[_Copy]:
-    """Every copy of one suite id, in the order CI reads them. Raises :class:`Refusal` when there is none or one is not an id."""
-    what, marker, key = suite_id.what, suite_id.marker, suite_id.key
-    env_marker = f'envs/{alias}/{marker}'
-    manifest_path = _shown(workdir, _manifest_path(alias))
-
-    def from_marker(name: str) -> list[_Copy]:
-        text = reader(name)
-        if text is None:
-            return []
-        value = next((line.strip() for line in text.splitlines() if line.strip()), '')
-        shown = _shown(workdir, name)
-        _refuse_conflict(text, shown)
-        return [_Copy(f'`{shown}`', _identifier(value, shown))]
-
-    def from_manifest() -> list[_Copy]:
-        value = manifest.get(key)
-        if value is None:
-            return []
-        if not isinstance(value, str):
-            raise Refusal(
-                f'`{key}` in `{manifest_path}` is not an id (it holds {value!r}); restore the manifest from git', heading=f'the manifest {key} is not an id'
-            )
-        return [_Copy(f'`{key}` in `{manifest_path}`', _identifier(value.strip(), manifest_path))]
-
-    copies = [*from_marker(env_marker), *from_manifest(), *from_marker(marker)]
-    if not copies:
-        env_shown = _shown(workdir, env_marker)
-        raise Refusal(
-            f'the {what} id is missing: neither `{env_shown}` nor `{key}` in `{manifest_path}` nor `{_shown(workdir, marker)}` '
-            f'holds it; commit `{env_shown}` (`{marker}` is written by the generating skill)',
-            heading=f'the {what} id is missing',
-        )
-    return copies
-
-
-def _env_manifest(workdir: Path, alias: str, reader: Callable[[str], str | None]) -> Mapping[str, Any]:
-    relative = _manifest_path(alias)
-    text = reader(relative)
-    if text is None:
-        raise Refusal(
-            f'ci.yaml `env: {alias}` has no manifest at `{_shown(workdir, relative)}`; '
-            'save the env with /save-env under that alias, or set `env` to an alias under `envs/`',
-            heading=f'the env {alias} has no manifest',
-        )
-    try:
-        manifest = yaml.safe_load(text)
-    except yaml.YAMLError as error:
-        raise Refusal(f'`{_shown(workdir, relative)}` is not valid YAML; restore it from git', heading='the env manifest is not valid YAML') from error
-    return manifest if isinstance(manifest, Mapping) else {}
-
-
-def _env_id(workdir: Path, alias: str, manifest: Mapping[str, Any]) -> str:
-    env_id = manifest.get('env_id')
-    if not isinstance(env_id, str) or not _ID.fullmatch(env_id):
-        raise Refusal(
-            f'`{_shown(workdir, _manifest_path(alias))}` records no `env_id`; deploy the env with /use-env {alias} and commit the manifest',
-            heading='the env manifest records no env_id',
-        )
-    return env_id
 
 
 def _agent_env(simulate: Path) -> tuple[str, ...]:
@@ -456,11 +372,10 @@ def check_offline(workdir: Path, *, version: str = __version__) -> Offline:
     """All the offline rules, in the order a reader fixes them. Raises :class:`Refusal` naming the first problem."""
     simulate = _simulate_path(workdir)
     config = load_config(workdir)
-    ids = read_ids(workdir, config)
-    check_id_copies(workdir, config)
+    address = read_suite_address(workdir, config)
     env_names = _agent_env(simulate)
     check_sdk_pin(workdir, version=version)
-    return Offline(workdir, config, ids, env_names, simulate)
+    return Offline(workdir, config, address, env_names, simulate)
 
 
 def today_utc() -> date:
